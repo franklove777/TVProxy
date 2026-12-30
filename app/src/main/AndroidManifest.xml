@@ -47,7 +47,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Native Android VpnService hosting sing-box (libbox.aar) -->
+        <!-- Native Android VpnService hosting active proxy core (sing-box / mihomo) -->
         <service
             android:name=".vpn.TVProxyVpnService"
             android:exported="false"
@@ -58,7 +58,7 @@
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="sing_box_vpn_proxy" />
+                android:value="${fgsSubtype}" />
         </service>
     </application>
 </manifest>

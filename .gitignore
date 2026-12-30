@@ -20,5 +20,9 @@ Thumbs.db
 *.jks
 *.keystore
 
-# Binary libbox AAR (download or build separately; see app/libs/README.txt)
+# Binary core AAR / native libraries (download or build separately; see libs README.txt)
 app/libs/*.aar
+app/libs/**/*.aar
+app/src/*/libs/*.aar
+app/src/*/libs/*.jar
+app/src/*/jniLibs/**/*.so

@@ -1,0 +1,98 @@
+name: Build TVProxy (Sing-box)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      singbox_version:
+        description: "SagerNet/sing-box tag used to build libbox.aar"
+        required: false
+        default: "v1.12.25"
+
+env:
+  SINGBOX_VERSION: ${{ github.event.inputs.singbox_version || 'v1.12.25' }}
+  GOMOBILE_VERSION: "v0.1.8"
+
+jobs:
+  build-singbox-debug:
+    name: Assemble Sing-box Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (with Gradle cache)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "gradle"
+
+      - name: Restore cached libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: app/src/singbox/libs/libbox.aar
+          key: libbox-android-${{ env.SINGBOX_VERSION }}-${{ env.GOMOBILE_VERSION }}-v1
+
+      - name: Set up Go for libbox build
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - name: Build libbox.aar from SagerNet/sing-box
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Using JDK:"
+          java --version
+
+          # Ensure Android SDK licenses and NDK are available for sing-box build_libbox
+          if [ ! -f "${ANDROID_HOME}/licenses/android-sdk-license" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          if [ ! -d "${ANDROID_HOME}/ndk" ] || [ -z "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null || true)" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108"
+          fi
+
+          # Install SagerNet gomobile/gobind fork required by sing-box
+          go install -v "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go install -v "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          gomobile init
+
+          # Clone matched SagerNet/sing-box release tag and compile Android libbox.aar
+          rm -rf /tmp/sing-box
+          git clone --depth 1 --branch "${SINGBOX_VERSION}" https://github.com/SagerNet/sing-box.git /tmp/sing-box
+          cd /tmp/sing-box
+          go run ./cmd/internal/build_libbox -target android
+
+          mkdir -p "${GITHUB_WORKSPACE}/app/src/singbox/libs"
+          cp -f /tmp/sing-box/libbox.aar "${GITHUB_WORKSPACE}/app/src/singbox/libs/libbox.aar"
+          ls -lh "${GITHUB_WORKSPACE}/app/src/singbox/libs/libbox.aar"
+
+      - name: Verify libbox.aar exists
+        shell: bash
+        run: |
+          test -s app/src/singbox/libs/libbox.aar
+          ls -lh app/src/singbox/libs/libbox.aar
+
+      - name: Build Sing-box Debug APK
+        shell: bash
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleSingboxDebug --stacktrace
+
+      - name: Upload Sing-box Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tvproxy-singbox-debug-apk
+          path: app/build/outputs/apk/singbox/debug/*.apk
+          if-no-files-found: error

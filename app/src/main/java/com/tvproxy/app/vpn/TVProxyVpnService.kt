@@ -18,14 +18,14 @@ import androidx.core.content.ContextCompat
 import com.tvproxy.app.MainActivity
 import com.tvproxy.app.R
 import com.tvproxy.app.TVProxyApplication
+import com.tvproxy.app.core.CoreKernelProvider
+import com.tvproxy.app.core.ProxyKernelController
+import com.tvproxy.app.core.TunConfig
+import com.tvproxy.app.core.VpnHostCallback
 import com.tvproxy.app.data.ConfigRepository
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
 import com.tvproxy.app.model.VpnState
-import io.nekohasekai.libbox.BoxService
-import io.nekohasekai.libbox.Libbox
-import io.nekohasekai.libbox.SetupOptions
-import io.nekohasekai.libbox.TunOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.File
 import java.net.InetAddress
 
 /**
@@ -56,35 +55,42 @@ object VpnStateHolder {
 }
 
 /**
- * 安卓原生 VpnService 实现：
+ * 安卓原生 VpnService 公共壳实现（内核无关）：
  * 1. 管理前台保活通知（适配 Android 8+ 通知渠道及 Android 14+ foregroundServiceType）。
- * 2. 驱动 sing-box (libbox.aar) 核心的启动、重启热重载与停止。
- * 3. 在建立 TUN 虚拟网卡时，根据手机端传来的白名单/黑名单应用分流规则，
- *    调用原生 `addAllowedApplication` 或 `addDisallowedApplication`。
+ * 2. 通过 [CoreKernelProvider] 获取当前 flavor 对应的 [ProxyKernelController]（Sing-box 或 Mihomo），
+ *    负责驱动内核的初始化、启动、热重载与停止。
+ * 3. 实现 [VpnHostCallback]，根据内核桥接层传入的 [TunConfig] 以及手机端下发的白名单/黑名单分流规则，
+ *    调用原生 `addAllowedApplication` 或 `addDisallowedApplication` 建立 TUN 虚拟网卡。
  */
-class TVProxyVpnService : VpnService() {
+class TVProxyVpnService : VpnService(), VpnHostCallback {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
 
     private lateinit var configRepository: ConfigRepository
-    private lateinit var platformBridge: LibboxPlatformBridge
+    private lateinit var kernelController: ProxyKernelController
 
-    private var boxService: BoxService? = null
     private var tunInterface: ParcelFileDescriptor? = null
+
+    override val serviceContext: Context
+        get() = this
 
     override fun onCreate() {
         super.onCreate()
         configRepository = (application as TVProxyApplication).configRepository
-        platformBridge = LibboxPlatformBridge(this)
+        kernelController = CoreKernelProvider.createKernelController(this)
         createNotificationChannel()
-        initLibboxEnvironment()
+        runCatching {
+            kernelController.initialize(this)
+        }.onFailure {
+            Log.e(TAG, "Failed to initialize ${kernelController.coreName} kernel", it)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                promoteToForeground("正在启动 sing-box 内核...")
+                promoteToForeground("正在启动 ${kernelController.coreName} 内核...")
                 serviceScope.launch { startTunnelInternal() }
             }
 
@@ -117,48 +123,31 @@ class TVProxyVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun initLibboxEnvironment() {
-        val baseDir = File(filesDir, "sing-box").apply { mkdirs() }
-        val workingDir = File(baseDir, "work").apply { mkdirs() }
-        val tempDir = File(cacheDir, "sing-box-tmp").apply { mkdirs() }
-
-        runCatching {
-            val setupOptions = SetupOptions().apply {
-                basePath = baseDir.absolutePath
-                workingPath = workingDir.absolutePath
-                tempPath = tempDir.absolutePath
-                fixAndroidStack = true
-            }
-            Libbox.setup(setupOptions)
-        }.onFailure {
-            Log.e(TAG, "Libbox.setup failed", it)
-        }
-    }
-
     private suspend fun startTunnelInternal() = lifecycleMutex.withLock {
-        if (boxService != null) {
-            Log.d(TAG, "sing-box service already running")
+        if (kernelController.isRunning()) {
+            Log.d(TAG, "${kernelController.coreName} kernel already running")
             return
         }
 
-        VpnStateHolder.update(VpnState.STARTING, "正在初始化 TUN 网卡与内核...")
+        VpnStateHolder.update(
+            VpnState.STARTING,
+            "正在初始化 TUN 网卡与 ${kernelController.coreName} 内核..."
+        )
         runCatching {
-            val configJson = configRepository.getEffectiveSingBoxConfig()
-            val service = Libbox.newService(configJson, platformBridge)
-            service.start()
-            boxService = service
+            val effectiveConfig = configRepository.getEffectiveConfig()
+            kernelController.start(effectiveConfig)
 
             val splitConfig = configRepository.splitTunnelConfig.value
-            val summary = "运行中 · ${splitConfig.mode.label}"
+            val summary = "${kernelController.coreName} 运行中 · ${splitConfig.mode.label}"
             VpnStateHolder.update(VpnState.RUNNING, summary)
             updateForegroundNotification("TVProxy 已连接", summary)
-            Log.i(TAG, "sing-box VPN started successfully")
+            Log.i(TAG, "${kernelController.coreName} VPN started successfully")
         }.onFailure { error ->
-            Log.e(TAG, "Failed to start sing-box VPN", error)
+            Log.e(TAG, "Failed to start ${kernelController.coreName} VPN", error)
             closeResourcesSafely()
             VpnStateHolder.update(
                 VpnState.ERROR,
-                "启动失败: ${error.localizedMessage ?: "请检查 sing-box 配置"}"
+                "启动失败: ${error.localizedMessage ?: "请检查 ${kernelController.coreName} 配置"}"
             )
             stopForegroundCompat()
             stopSelf()
@@ -176,74 +165,73 @@ class TVProxyVpnService : VpnService() {
     }
 
     private fun closeResourcesSafely() {
-        runCatching { boxService?.close() }.onFailure { Log.w(TAG, "Error closing BoxService", it) }
-        boxService = null
-        runCatching { tunInterface?.close() }.onFailure { Log.w(TAG, "Error closing TUN fd", it) }
+        runCatching { kernelController.stop() }
+            .onFailure { Log.w(TAG, "Error stopping ${kernelController.coreName} kernel", it) }
+        runCatching { tunInterface?.close() }
+            .onFailure { Log.w(TAG, "Error closing TUN fd", it) }
         tunInterface = null
     }
 
+    override fun isVpnPrepared(): Boolean = prepare(this) == null
+
+    override fun protectSocket(fd: Int): Boolean {
+        val protected = protect(fd)
+        if (!protected) {
+            Log.w(TAG, "VpnService.protect(fd=$fd) returned false")
+        }
+        return protected
+    }
+
     /**
-     * 被 [LibboxPlatformBridge.openTun] 回调：
-     * 根据内核下发的 [TunOptions] + 手机端下发的分流名单构造 `VpnService.Builder` 并建立 TUN 网卡。
+     * 被当前 flavor 的内核桥接层回调：
+     * 根据内核下发的 [TunConfig] + 手机端下发的分流名单构造 `VpnService.Builder` 并建立 TUN 网卡。
      */
-    internal fun openTunInterface(options: TunOptions): Int {
-        if (prepare(this) != null) {
+    override fun openTun(config: TunConfig): Int {
+        if (!isVpnPrepared()) {
             throw IllegalStateException("系统尚未授予 VPN 权限，请先在 TV 主界面授权")
         }
 
         val builder = Builder()
-            .setSession("TVProxy sing-box TUN")
-            .setMtu(options.mtu.takeIf { it > 0 } ?: DEFAULT_MTU)
+            .setSession(config.sessionName)
+            .setMtu(config.mtu.takeIf { it > 0 } ?: DEFAULT_MTU)
 
         // 1. 写入 IPv4 / IPv6 TUN 网卡地址
-        val inet4Addresses = options.inet4Address
-        while (inet4Addresses.hasNext()) {
-            val prefix = inet4Addresses.next()
-            builder.addAddress(prefix.address(), prefix.prefix())
+        config.inet4Addresses.forEach { prefix ->
+            builder.addAddress(prefix.address, prefix.prefixLength)
         }
-        val inet6Addresses = options.inet6Address
-        while (inet6Addresses.hasNext()) {
-            val prefix = inet6Addresses.next()
-            builder.addAddress(prefix.address(), prefix.prefix())
+        config.inet6Addresses.forEach { prefix ->
+            builder.addAddress(prefix.address, prefix.prefixLength)
         }
 
-        // 2. 配置路由表（支持 auto_route 以及排除局域网网段）
-        if (options.autoRoute) {
-            val dnsServer = runCatching { options.dnsServerAddress.value }.getOrNull()
-            if (!dnsServer.isNullOrBlank()) {
-                builder.addDnsServer(dnsServer)
+        // 2. 配置路由表（支持 autoRoute、DNS 以及排除局域网网段）
+        if (config.autoRoute) {
+            config.dnsServers.filter { it.isNotBlank() }.forEach { dns ->
+                builder.addDnsServer(dns)
             }
 
-            val inet4Routes = options.inet4RouteAddress
-            var hasExplicitV4Route = false
-            while (inet4Routes.hasNext()) {
-                val prefix = inet4Routes.next()
-                builder.addRoute(prefix.address(), prefix.prefix())
-                hasExplicitV4Route = true
-            }
-            if (!hasExplicitV4Route) {
+            if (config.inet4Routes.isEmpty()) {
                 builder.addRoute("0.0.0.0", 0)
+            } else {
+                config.inet4Routes.forEach { route ->
+                    builder.addRoute(route.address, route.prefixLength)
+                }
             }
 
-            val inet6Routes = options.inet6RouteAddress
-            while (inet6Routes.hasNext()) {
-                val prefix = inet6Routes.next()
-                builder.addRoute(prefix.address(), prefix.prefix())
+            config.inet6Routes.forEach { route ->
+                builder.addRoute(route.address, route.prefixLength)
             }
 
             // Android 13+ 支持显式排除路由，确保局域网 HTTP 控制台始终直连可达
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val excludeV4 = options.inet4RouteExcludeAddress
-                while (excludeV4.hasNext()) {
-                    val prefix = excludeV4.next()
+                config.inet4ExcludeRoutes.forEach { exclude ->
                     builder.excludeRoute(
-                        IpPrefix(InetAddress.getByName(prefix.address()), prefix.prefix())
+                        IpPrefix(InetAddress.getByName(exclude.address), exclude.prefixLength)
                     )
                 }
             }
         }
 
-        // 3. 绑定分应用分流策略（核心要求：addAllowedApplication / addDisallowedApplication）
+        // 3. 绑定分应用分流策略（addAllowedApplication / addDisallowedApplication）
         val splitConfig = configRepository.splitTunnelConfig.value
         applySplitTunnelRules(builder, splitConfig)
 
@@ -256,7 +244,10 @@ class TVProxyVpnService : VpnService() {
 
         tunInterface?.close()
         tunInterface = pfd
-        Log.i(TAG, "TUN established fd=${pfd.fd}, mode=${splitConfig.mode}, pkgs=${splitConfig.packages.size}")
+        Log.i(
+            TAG,
+            "TUN established core=${kernelController.coreName}, fd=${pfd.fd}, mode=${splitConfig.mode}, pkgs=${splitConfig.packages.size}"
+        )
         return pfd.fd
     }
 
@@ -274,7 +265,6 @@ class TVProxyVpnService : VpnService() {
                     .filter { it != selfPkg && isPackageInstalled(it) }
 
                 if (validAllowed.isEmpty()) {
-                    // 若白名单为空，降级为仅排除自身，避免系统把自身回环或无有效目标
                     Log.w(TAG, "Whitelist is empty; falling back to disallowing self only")
                     runCatching { builder.addDisallowedApplication(selfPkg) }
                 } else {
@@ -289,7 +279,7 @@ class TVProxyVpnService : VpnService() {
             }
 
             SplitTunnelMode.BLACKLIST -> {
-                // 必须排除自身，避免 sing-box 代理及本地 8080 HTTP 服务陷入流量回环
+                // 必须排除自身，避免代理内核及本地 8080 HTTP 服务陷入流量回环
                 runCatching { builder.addDisallowedApplication(selfPkg) }
                 splitConfig.packages
                     .filter { it != selfPkg && isPackageInstalled(it) }

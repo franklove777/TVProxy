@@ -5,7 +5,8 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tvproxy.app.TVProxyApplication
-import com.tvproxy.app.core.SingBoxApiClient
+import com.tvproxy.app.core.CoreKernelProvider
+import com.tvproxy.app.core.KernelApiClient
 import com.tvproxy.app.model.ConnectionSummary
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.TVProxyUiState
@@ -39,7 +40,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
     private val configRepository = app.configRepository
     private val appsScanner = app.installedAppsScanner
 
-    private val apiClient = SingBoxApiClient(
+    private val apiClient: KernelApiClient = CoreKernelProvider.createApiClient(
         secretProvider = { configRepository.getClashApiSecret() }
     )
 

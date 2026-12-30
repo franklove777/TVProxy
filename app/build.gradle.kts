@@ -28,6 +28,43 @@ android {
         }
     }
 
+    flavorDimensions += "core"
+
+    productFlavors {
+        create("singbox") {
+            dimension = "core"
+            applicationIdSuffix = ".singbox"
+            versionNameSuffix = "-singbox"
+            buildConfigField("String", "CORE_TYPE", "\"singbox\"")
+            buildConfigField("String", "CORE_DISPLAY_NAME", "\"Sing-box\"")
+            buildConfigField("String", "CONFIG_FORMAT", "\"json\"")
+            manifestPlaceholders["fgsSubtype"] = "sing_box_vpn_proxy"
+        }
+
+        create("mihomo") {
+            dimension = "core"
+            applicationIdSuffix = ".mihomo"
+            versionNameSuffix = "-mihomo"
+            buildConfigField("String", "CORE_TYPE", "\"mihomo\"")
+            buildConfigField("String", "CORE_DISPLAY_NAME", "\"Mihomo\"")
+            buildConfigField("String", "CONFIG_FORMAT", "\"yaml\"")
+            manifestPlaceholders["fgsSubtype"] = "mihomo_vpn_proxy"
+        }
+    }
+
+    sourceSets {
+        getByName("singbox") {
+            java.setSrcDirs(listOf("src/singbox/java"))
+            res.setSrcDirs(listOf("src/singbox/res"))
+            jniLibs.setSrcDirs(listOf("src/singbox/jniLibs"))
+        }
+        getByName("mihomo") {
+            java.setSrcDirs(listOf("src/mihomo/java"))
+            res.setSrcDirs(listOf("src/mihomo/res"))
+            jniLibs.setSrcDirs(listOf("src/mihomo/jniLibs"))
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -50,8 +87,18 @@ android {
 }
 
 dependencies {
-    // sing-box GoMobile core (place libbox.aar in app/libs/)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
+    // 公共本地依赖（仅放置与内核无关的通用 jar/aar）
+    implementation(fileTree(mapOf("dir" to "libs/common", "include" to listOf("*.jar", "*.aar"))))
+
+    // Sing-box 专属核心依赖（仅 singbox flavor 编译打包：将 libbox.aar 置于 app/src/singbox/libs/）
+    "singboxImplementation"(
+        fileTree(mapOf("dir" to "src/singbox/libs", "include" to listOf("*.jar", "*.aar")))
+    )
+
+    // Mihomo 专属核心依赖（仅 mihomo flavor 编译打包：将 mihomo.aar / libclash.aar 置于 app/src/mihomo/libs/）
+    "mihomoImplementation"(
+        fileTree(mapOf("dir" to "src/mihomo/libs", "include" to listOf("*.jar", "*.aar")))
+    )
 
     // Core Android & Lifecycle
     implementation("androidx.core:core-ktx:1.15.0")

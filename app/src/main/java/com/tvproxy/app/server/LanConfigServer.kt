@@ -15,9 +15,9 @@ import org.json.JSONObject
  *
  * 功能：
  * - `GET /`：返回适配手机浏览器的配置与分流管理页面（无外部 CDN 依赖）。
- * - `GET /api/status`：返回当前 TVProxy VPN 状态、分流模式摘要。
- * - `GET /api/config`：读取当前 sing-box JSON 配置。
- * - `POST /api/config`：接收手机端上传的 sing-box JSON 配置并触发回调热重载。
+ * - `GET /api/status`：返回当前 TVProxy 内核类型、VPN 状态、分流模式摘要。
+ * - `GET /api/config`：读取当前内核配置（Sing-box JSON / Mihomo YAML）。
+ * - `POST /api/config`：接收手机端上传的内核配置并触发回调热重载。
  * - `GET /api/apps`：返回 TV 启动时扫描到的非系统应用列表 + 当前分流白名单/黑名单。
  * - `POST /api/split-tunnel`：接收手机端传来的分流模式与包名列表并触发回调热重载。
  */
@@ -65,6 +65,8 @@ class LanConfigServer(
     private fun handleGetStatus(): Response {
         val split = configRepository.splitTunnelConfig.value
         val payload = JSONObject().apply {
+            put("coreName", configRepository.coreName)
+            put("configFormat", configRepository.configFormat)
             put("vpnState", VpnStateHolder.state.value.name)
             put("vpnMessage", VpnStateHolder.message.value)
             put("splitMode", split.mode.name)
@@ -76,7 +78,9 @@ class LanConfigServer(
 
     private fun handleGetConfig(): Response {
         val payload = JSONObject().apply {
-            put("config", configRepository.getRawSingBoxConfig())
+            put("coreName", configRepository.coreName)
+            put("configFormat", configRepository.configFormat)
+            put("config", configRepository.getRawConfig())
         }
         return jsonResponse(Response.Status.OK, payload)
     }
@@ -90,7 +94,7 @@ class LanConfigServer(
             )
         }
 
-        // 兼容直接 POST sing-box JSON 或包装格式 {"config": "..."}
+        // 兼容直接 POST 原文（JSON / YAML）或包装格式 {"config": "..."}
         val rawConfig = runCatching {
             val obj = JSONObject(body)
             if (obj.has("config") && obj.get("config") is String) {
@@ -100,7 +104,7 @@ class LanConfigServer(
             }
         }.getOrElse { body }
 
-        val saveResult = configRepository.saveSingBoxConfig(rawConfig)
+        val saveResult = configRepository.saveConfig(rawConfig)
         return saveResult.fold(
             onSuccess = {
                 onConfigUpdated()
@@ -108,7 +112,7 @@ class LanConfigServer(
                     Response.Status.OK,
                     JSONObject()
                         .put("ok", true)
-                        .put("message", "sing-box 配置已保存，若代理运行中将自动热重载")
+                        .put("message", "${configRepository.coreName} 配置已保存，若代理运行中将自动热重载")
                 )
             },
             onFailure = { err ->
@@ -116,7 +120,7 @@ class LanConfigServer(
                     Response.Status.BAD_REQUEST,
                     JSONObject()
                         .put("ok", false)
-                        .put("error", "JSON 配置解析失败: ${err.message}")
+                        .put("error", "${configRepository.configFormat.uppercase()} 配置校验失败: ${err.message}")
                 )
             }
         )
@@ -206,7 +210,12 @@ class LanConfigServer(
     }
 
     private fun serveMobileWebUi(): Response {
-        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", MOBILE_WEB_HTML)
+        val html = MOBILE_WEB_HTML
+            .replace("__CORE_NAME__", configRepository.coreName)
+            .replace("__CONFIG_FORMAT__", configRepository.configFormat)
+            .replace("__CONFIG_FORMAT_UPPER__", configRepository.configFormat.uppercase())
+            .replace("__CONFIG_ACCEPT__", configRepository.configFileAccept)
+        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
     }
 
     companion object {
@@ -251,13 +260,13 @@ class LanConfigServer(
                 <h1>TVProxy 手机配置端</h1>
                 <div class="sub" id="statusBar">正在连接电视端...</div>
                 <div class="tabs">
-                  <button class="tab active" onclick="switchTab('config', this)">sing-box 配置</button>
+                  <button class="tab active" onclick="switchTab('config', this)">__CORE_NAME__ 配置</button>
                   <button class="tab" onclick="switchTab('split', this)">应用分流名单</button>
                 </div>
 
                 <div class="card" id="panel-config">
-                  <div class="sub">粘贴或上传 sing-box JSON 配置（系统将自动保留 127.0.0.1:9090 Clash API）</div>
-                  <input type="file" accept=".json,application/json" onchange="loadFile(event)" style="margin-bottom:10px;color:#94a3b8" />
+                  <div class="sub">粘贴或上传 __CORE_NAME__ (__CONFIG_FORMAT_UPPER__) 配置（系统将自动保留 127.0.0.1:9090 Clash API）</div>
+                  <input type="file" accept="__CONFIG_ACCEPT__" onchange="loadFile(event)" style="margin-bottom:10px;color:#94a3b8" />
                   <textarea id="configEditor" placeholder="加载中..."></textarea>
                   <button class="btn" onclick="saveConfig()">保存配置并同步至 TV</button>
                 </div>
@@ -339,10 +348,21 @@ class LanConfigServer(
                   return s.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
                 }
 
+                const CONFIG_FORMAT = '__CONFIG_FORMAT__';
+
                 async function saveConfig() {
                   const raw = document.getElementById('configEditor').value;
-                  try { JSON.parse(raw); } catch (e) { showToast('JSON 格式错误: ' + e.message); return; }
-                  const res = await fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json'}, body: raw });
+                  if (CONFIG_FORMAT === 'json') {
+                    try { JSON.parse(raw); } catch (e) { showToast('JSON 格式错误: ' + e.message); return; }
+                  } else if (!raw.trim()) {
+                    showToast('配置内容不能为空');
+                    return;
+                  }
+                  const res = await fetch('/api/config', {
+                    method:'POST',
+                    headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({ config: raw })
+                  });
                   const data = await res.json();
                   showToast(data.message || data.error || '完成');
                   loadStatus();
@@ -363,7 +383,7 @@ class LanConfigServer(
                   const r = await fetch('/api/status');
                   const s = await r.json();
                   document.getElementById('statusBar').textContent =
-                    'VPN: ' + s.vpnState + ' (' + s.vpnMessage + ') · 分流: ' + s.splitMode + ' (' + s.splitPackageCount + '个应用)';
+                    '内核: ' + (s.coreName || '__CORE_NAME__') + ' · VPN: ' + s.vpnState + ' (' + s.vpnMessage + ') · 分流: ' + s.splitMode + ' (' + s.splitPackageCount + '个应用)';
                 }
 
                 async function bootstrap() {

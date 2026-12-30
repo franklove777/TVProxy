@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
+import com.tvproxy.app.BuildConfig
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.ui.theme.TVProxyColors
@@ -43,7 +44,7 @@ private const val GRID_COLUMNS = 2
  * 单屏三区布局 — 区域 3：右侧节点网格。
  *
  * 焦点边界规则：
- * - 第一行节点 (`index < GRID_COLUMNS`)：`up = FocusRequester.Cancel`（明确上边界，不跑出网格）。
+ * - 第一行节点 (`index < GRID_COLUMNS`)：`up = topFocusRequester ?: FocusRequester.Cancel`（向上精准切入模块化看板或锁死上边界）。
  * - 第一列节点 (`index % GRID_COLUMNS == 0`)：`left = masterSwitchFocusRequester`（按左键精准跳回主控开关）。
  * - 最右列节点 (`index % GRID_COLUMNS == GRID_COLUMNS - 1`)：`right = FocusRequester.Cancel`。
  */
@@ -56,7 +57,8 @@ fun ProxyNodeGrid(
     firstNodeFocusRequester: FocusRequester,
     masterSwitchFocusRequester: FocusRequester,
     onSelectNode: (ProxyNode) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    topFocusRequester: FocusRequester? = null
 ) {
     Column(
         modifier = modifier
@@ -104,7 +106,7 @@ fun ProxyNodeGrid(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "请点击左侧「手机扫码配置」上传 sing-box 配置，然后开启代理",
+                        text = "请点击左侧「手机扫码配置」上传 ${BuildConfig.CORE_DISPLAY_NAME} 配置，然后开启代理",
                         color = TVProxyColors.TextSecondary,
                         fontSize = 14.sp
                     )
@@ -134,7 +136,7 @@ fun ProxyNodeGrid(
                         .height(104.dp)
                         .focusProperties {
                             if (isFirstRow) {
-                                up = FocusRequester.Cancel
+                                up = topFocusRequester ?: FocusRequester.Cancel
                             }
                             if (isLeftColumn) {
                                 left = masterSwitchFocusRequester

@@ -9,8 +9,10 @@ import android.os.Build
 import android.os.Process
 import android.system.OsConstants
 import android.util.Log
+import com.tvproxy.app.core.CidrAddress
+import com.tvproxy.app.core.TunConfig
+import com.tvproxy.app.core.VpnHostCallback
 import io.nekohasekai.libbox.InterfaceUpdateListener
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.Notification
@@ -22,10 +24,11 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 
 /**
- * sing-box `libbox.aar` 与 Android 原生 `VpnService` 之间的桥接层。
+ * sing-box `libbox.aar` 与 Android 原生 `VpnService`（通过 [VpnHostCallback]）之间的桥接层。
+ * 仅存在于 `src/singbox` source set 中，避免 `mihomo` flavor 编译时产生 `libbox` 依赖污染。
  *
  * 职责：
- * 1. `openTun(options)`：回调 [TVProxyVpnService] 创建 TUN 虚拟网卡并返回原生文件描述符 fd。
+ * 1. `openTun(options)`：将 `libbox.TunOptions` 转换为通用 [TunConfig] 并回调宿主创建 TUN 网卡返回 fd。
  * 2. `autoDetectInterfaceControl(fd)`：调用 `VpnService.protect(fd)` 防止内核出站流量回环。
  * 3. `startDefaultInterfaceMonitor` / `closeDefaultInterfaceMonitor`：监听系统默认物理网卡切换。
  * 4. `findConnectionOwner` / `packageNameByUid` / `uidByPackageName`：供内核按应用归属匹配路由规则。
@@ -34,24 +37,81 @@ import java.net.NetworkInterface
  * 若升级 libbox 后出现 `overrides nothing`，按目标 AAR 的 `PlatformInterface` 增删对应方法即可。
  */
 class LibboxPlatformBridge(
-    private val vpnService: TVProxyVpnService
+    private val vpnHost: VpnHostCallback
 ) : PlatformInterface {
 
+    private val context: Context
+        get() = vpnHost.serviceContext
+
     private val connectivityManager =
-        vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
     override fun autoDetectInterfaceControl(fd: Int) {
-        if (!vpnService.protect(fd)) {
-            Log.w(TAG, "VpnService.protect(fd=$fd) returned false")
-        }
+        vpnHost.protectSocket(fd)
     }
 
     override fun openTun(options: TunOptions): Int {
-        return vpnService.openTunInterface(options)
+        val inet4Addresses = buildList {
+            val iter = options.inet4Address
+            while (iter.hasNext()) {
+                val prefix = iter.next()
+                add(CidrAddress(prefix.address(), prefix.prefix()))
+            }
+        }
+        val inet6Addresses = buildList {
+            val iter = options.inet6Address
+            while (iter.hasNext()) {
+                val prefix = iter.next()
+                add(CidrAddress(prefix.address(), prefix.prefix()))
+            }
+        }
+
+        val dnsServers = buildList {
+            val dns = runCatching { options.dnsServerAddress.value }.getOrNull()
+            if (!dns.isNullOrBlank()) add(dns)
+        }
+        val inet4Routes = buildList {
+            val iter = options.inet4RouteAddress
+            while (iter.hasNext()) {
+                val prefix = iter.next()
+                add(CidrAddress(prefix.address(), prefix.prefix()))
+            }
+        }
+        val inet6Routes = buildList {
+            val iter = options.inet6RouteAddress
+            while (iter.hasNext()) {
+                val prefix = iter.next()
+                add(CidrAddress(prefix.address(), prefix.prefix()))
+            }
+        }
+        val inet4ExcludeRoutes = buildList {
+            val iter = options.inet4RouteExcludeAddress
+            while (iter.hasNext()) {
+                val prefix = iter.next()
+                add(CidrAddress(prefix.address(), prefix.prefix()))
+            }
+        }
+
+        val tunConfig = TunConfig(
+            sessionName = "TVProxy Sing-box TUN",
+            mtu = options.mtu,
+            inet4Addresses = inet4Addresses,
+            inet6Addresses = inet6Addresses,
+            autoRoute = options.autoRoute,
+            dnsServers = dnsServers,
+            inet4Routes = inet4Routes,
+            inet6Routes = inet6Routes,
+            inet4ExcludeRoutes = inet4ExcludeRoutes
+        )
+        return vpnHost.openTun(tunConfig)
+    }
+
+    override fun writeLog(message: String) {
+        Log.d(TAG, message)
     }
 
     override fun useProcFS(): Boolean {
@@ -84,20 +144,20 @@ class LibboxPlatformBridge(
     }
 
     override fun packageNameByUid(uid: Int): String {
-        val packages = vpnService.packageManager.getPackagesForUid(uid)
+        val packages = context.packageManager.getPackagesForUid(uid)
         return packages?.firstOrNull().orEmpty()
     }
 
     override fun uidByPackageName(packageName: String): Int {
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                vpnService.packageManager.getPackageUid(
+                context.packageManager.getPackageUid(
                     packageName,
                     android.content.pm.PackageManager.PackageInfoFlags.of(0L)
                 )
             } else {
                 @Suppress("DEPRECATION")
-                vpnService.packageManager.getPackageUid(packageName, 0)
+                context.packageManager.getPackageUid(packageName, 0)
             }
         }.getOrDefault(Process.INVALID_UID)
     }
@@ -151,10 +211,10 @@ class LibboxPlatformBridge(
                     mtu = netIf.mtu
                     name = netIf.name
                     var flags = 0
-                    if (netIf.isUp) flags = flags or Libbox.InterfaceFlagUp
-                    if (netIf.isLoopback) flags = flags or Libbox.InterfaceFlagLoopback
-                    if (netIf.isPointToPoint) flags = flags or Libbox.InterfaceFlagPointToPoint
-                    if (netIf.supportsMulticast()) flags = flags or Libbox.InterfaceFlagMulticast
+                    if (netIf.isUp) flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                    if (netIf.isLoopback) flags = flags or OsConstants.IFF_LOOPBACK
+                    if (netIf.isPointToPoint) flags = flags or OsConstants.IFF_POINTOPOINT
+                    if (netIf.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
                     this.flags = flags
                 }
             }.getOrNull()

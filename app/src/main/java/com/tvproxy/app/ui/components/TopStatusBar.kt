@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
+import com.tvproxy.app.BuildConfig
 import com.tvproxy.app.model.TVProxyUiState
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.ui.theme.TVProxyColors
@@ -68,7 +69,21 @@ fun TopStatusBar(
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold
             )
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TVProxyColors.AccentCyan.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = BuildConfig.CORE_DISPLAY_NAME,
+                    color = TVProxyColors.AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))

@@ -32,13 +32,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.tvproxy.app.ui.theme.TVProxyColors
+import com.tvproxy.app.ui.theme.TVProxyFocusTokens
 
 /**
  * TV 遥控器强焦点反馈卡片：
  * 选中时触发：
- * 1. 平滑放大 `scale(1.06f)`
- * 2. 亮色粗边框 (`3.dp`) + 阴影浮起
- * 3. 背景高亮
+ * 1. 快速微幅放大（[TVProxyFocusTokens.FocusScale]）
+ * 2. 高饱和高亮青 (#00E5FF) 或纯白 (#FFFFFF) 的 3dp~4dp 粗高光描边 + 外发光浮起
+ * 3. 非聚焦状态零阴影，配合纯深色背景避免投影仪泛光
  */
 @Composable
 fun FocusableTvCard(
@@ -51,24 +52,25 @@ fun FocusableTvCard(
     focusedContainerColor: Color = if (isActive) TVProxyColors.SurfaceActiveHighlight else TVProxyColors.SurfaceHighlight,
     focusedBorderColor: Color = if (isActive) TVProxyColors.ActiveFocusBorder else TVProxyColors.FocusBorder,
     unfocusedBorderColor: Color = if (isActive) TVProxyColors.StatusGreen.copy(alpha = 0.55f) else TVProxyColors.UnfocusedBorder,
+    focusedBorderWidth: Dp = TVProxyFocusTokens.FocusBorderWidth,
     onFocusChange: ((Boolean) -> Unit)? = null,
     content: @Composable BoxScope.(isFocused: Boolean) -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
 
     val cardScale by animateFloatAsState(
-        targetValue = if (isFocused) 1.06f else 1.0f,
-        animationSpec = tween(durationMillis = 150),
+        targetValue = if (isFocused) TVProxyFocusTokens.FocusScale else 1.0f,
+        animationSpec = tween(durationMillis = TVProxyFocusTokens.FocusAnimationMs),
         label = "tvCardScale"
     )
     val containerColor by animateColorAsState(
         targetValue = if (isFocused) focusedContainerColor else unfocusedContainerColor,
-        animationSpec = tween(durationMillis = 150),
+        animationSpec = tween(durationMillis = TVProxyFocusTokens.FocusAnimationMs),
         label = "tvCardBg"
     )
     val borderColor by animateColorAsState(
         targetValue = if (isFocused) focusedBorderColor else unfocusedBorderColor,
-        animationSpec = tween(durationMillis = 150),
+        animationSpec = tween(durationMillis = TVProxyFocusTokens.FocusAnimationMs),
         label = "tvCardBorder"
     )
 
@@ -80,7 +82,7 @@ fun FocusableTvCard(
             .zIndex(if (isFocused) 2f else 0f)
             .scale(cardScale)
             .shadow(
-                elevation = if (isFocused) 18.dp else 2.dp,
+                elevation = if (isFocused) TVProxyFocusTokens.FocusGlowElevation else 0.dp,
                 shape = shape,
                 ambientColor = focusedBorderColor,
                 spotColor = focusedBorderColor
@@ -89,7 +91,7 @@ fun FocusableTvCard(
             .background(containerColor)
             .border(
                 border = BorderStroke(
-                    width = if (isFocused) 3.dp else 1.dp,
+                    width = if (isFocused) focusedBorderWidth else TVProxyFocusTokens.UnfocusedBorderWidth,
                     color = borderColor
                 ),
                 shape = shape

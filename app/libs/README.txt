@@ -1,8 +1,10 @@
-Place the compiled sing-box Android AAR (`libbox.aar`) in this directory (`app/libs/libbox.aar`).
+TVProxy uses Android Product Flavors (`singbox` and `mihomo`) to keep core libraries isolated:
 
-You can build `libbox.aar` from SagerNet/sing-box using gomobile:
-  git clone https://github.com/SagerNet/sing-box.git
-  cd sing-box
-  go run ./cmd/internal/build_libbox -target android
+- Sing-box core (`libbox.aar`):
+  Place in `app/src/singbox/libs/libbox.aar` (see `app/src/singbox/libs/README.txt`).
 
-Or extract `libbox.aar` from the official `SagerNet/sing-box-for-android` release artifacts.
+- Mihomo core (`mihomo.aar` / `libclash.aar`):
+  Place in `app/src/mihomo/libs/mihomo.aar` (see `app/src/mihomo/libs/README.txt`).
+
+- Common core-agnostic local jars/aars (optional):
+  Place in `app/libs/common/`.

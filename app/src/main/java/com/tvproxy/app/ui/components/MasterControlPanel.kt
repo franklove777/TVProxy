@@ -41,7 +41,7 @@ import com.tvproxy.app.ui.theme.TVProxyColors
  * 单屏三区布局 — 区域 2：左侧主控开关卡片 + 辅助操作卡片。
  *
  * 焦点路径锁定规则：
- * - 主控开关：`left = Cancel`（左边界锁死）、`up = Cancel`（上边界锁死）、`down = 测速卡片`、`right = 右侧首节点（若存在）`。
+ * - 主控开关：`left = Cancel`（左边界锁死）、`up = 顶部模块化看板（若存在）或 Cancel`、`down = 测速卡片`、`right = 右侧首节点（若存在）`。
  * - 辅助按钮：`left = Cancel`（左边界锁死）、`right = 右侧首节点`；最底部卡片 `down = Cancel`。
  */
 @OptIn(ExperimentalComposeUiApi::class)
@@ -55,15 +55,17 @@ fun MasterControlPanel(
     onToggleVpn: () -> Unit,
     onTestAllDelays: () -> Unit,
     onOpenQrDialog: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    topFocusRequester: FocusRequester? = null
 ) {
     val isRunning = uiState.vpnState == VpnState.RUNNING
     val isBusy = uiState.vpnState == VpnState.STARTING || uiState.vpnState == VpnState.STOPPING
     val rightTarget = firstNodeFocusRequester ?: FocusRequester.Cancel
+    val upTarget = topFocusRequester ?: FocusRequester.Cancel
 
     Column(
         modifier = modifier.fillMaxHeight(),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. 主控开关大卡片（初始化及弹窗关闭后焦点默认锁死在此处，始终保持可聚焦防止切换状态时丢焦）
         FocusableTvCard(
@@ -72,11 +74,11 @@ fun MasterControlPanel(
             isActive = isRunning,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1.35f)
+                .weight(1.3f)
                 .focusRequester(masterSwitchFocusRequester)
                 .focusProperties {
                     left = FocusRequester.Cancel
-                    up = FocusRequester.Cancel
+                    up = upTarget
                     down = testDelayFocusRequester
                     right = rightTarget
                 }
@@ -85,7 +87,7 @@ fun MasterControlPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight()
-                    .padding(24.dp),
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
@@ -95,7 +97,7 @@ fun MasterControlPanel(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(56.dp)
+                            .size(46.dp)
                             .clip(CircleShape)
                             .background(
                                 if (isRunning) TVProxyColors.StatusGreen.copy(alpha = 0.22f)
@@ -107,7 +109,7 @@ fun MasterControlPanel(
                             imageVector = Icons.Rounded.PowerSettingsNew,
                             contentDescription = "主控开关",
                             tint = if (isRunning) TVProxyColors.StatusGreen else TVProxyColors.AccentCyan,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(28.dp)
                         )
                     }
 
@@ -118,7 +120,7 @@ fun MasterControlPanel(
                                 if (isFocused) Color.White.copy(alpha = 0.16f)
                                 else Color.White.copy(alpha = 0.06f)
                             )
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = if (isRunning) "按 OK 断开" else "按 OK 启动",
@@ -139,22 +141,22 @@ fun MasterControlPanel(
                             VpnState.STOPPED -> "点击开启代理"
                         },
                         color = TVProxyColors.TextPrimary,
-                        fontSize = 26.sp,
+                        fontSize = 23.sp,
                         fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "当前节点：${uiState.selectedNodeName}",
-                        color = TVProxyColors.TextSecondary,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
+                        text = "当前节点：${uiState.selectedNodeName}",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
                         text = "分流策略：${uiState.splitTunnelConfig.mode.label} (${uiState.splitTunnelConfig.packages.size} 应用)",
                         color = TVProxyColors.AccentCyan,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -172,7 +174,7 @@ fun MasterControlPanel(
             enabled = true,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(84.dp)
+                .height(68.dp)
                 .focusRequester(testDelayFocusRequester)
                 .focusProperties {
                     left = FocusRequester.Cancel
@@ -185,21 +187,21 @@ fun MasterControlPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight()
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Speed,
                     contentDescription = "节点测速",
                     tint = TVProxyColors.AccentCyan,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(26.dp)
                 )
-                Spacer(modifier = Modifier.width(14.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
                         text = if (uiState.isTestingAllDelays) "正在测速..." else "全部节点测速",
                         color = TVProxyColors.TextPrimary,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
@@ -216,7 +218,7 @@ fun MasterControlPanel(
             onClick = onOpenQrDialog,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(92.dp)
+                .height(72.dp)
                 .focusRequester(qrConfigFocusRequester)
                 .focusProperties {
                     left = FocusRequester.Cancel
@@ -229,21 +231,21 @@ fun MasterControlPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight()
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Rounded.QrCode2,
                     contentDescription = "扫码配置",
                     tint = TVProxyColors.StatusAmber,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 )
-                Spacer(modifier = Modifier.width(14.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
                         text = "手机扫码配置 / 分流",
                         color = TVProxyColors.TextPrimary,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
