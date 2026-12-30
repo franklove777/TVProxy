@@ -6,11 +6,15 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tvproxy.app.TVProxyApplication
+import com.tvproxy.app.core.ConnectivityChecker
 import com.tvproxy.app.core.CoreKernelProvider
 import com.tvproxy.app.core.KernelApiClient
 import com.tvproxy.app.model.ConnectionSummary
 import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyNode
+import com.tvproxy.app.model.ServiceCheckStatus
+import com.tvproxy.app.model.SplitTunnelConfig
+import com.tvproxy.app.model.SplitTunnelMode
 import com.tvproxy.app.model.TVProxyUiState
 import com.tvproxy.app.model.TrafficStats
 import com.tvproxy.app.model.VpnState
@@ -29,6 +33,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * TVProxy 主界面 ViewModel：
@@ -52,6 +58,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
             profiles = configRepository.profiles.value,
             activeProfileId = configRepository.activeProfileId.value,
             outboundMode = configRepository.outboundMode.value,
+            serviceChecks = ConnectivityChecker.defaultServices(),
             splitTunnelConfig = configRepository.splitTunnelConfig.value,
             lanServerUrl = "http://${QrCodeGenerator.getLanIpv4Address()}:${LanConfigServer.DEFAULT_PORT}"
         )
@@ -78,13 +85,33 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun refreshInstalledApps() {
+        viewModelScope.launch {
+            val apps = appsScanner.scanNonSystemApps()
+            _uiState.update { it.copy(installedApps = apps) }
+            Log.i(TAG, "Refreshed ${apps.size} TV apps")
+        }
+    }
+
     private fun startLanConfigServer() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val server = LanConfigServer(
                     port = LanConfigServer.DEFAULT_PORT,
                     configRepository = configRepository,
-                    installedAppsProvider = { _uiState.value.installedApps },
+                    installedAppsProvider = {
+                        val cached = _uiState.value.installedApps
+                        if (cached.isNotEmpty()) {
+                            cached
+                        } else {
+                            // 若启动扫描尚未完成或为空，按需实时重新扫描
+                            kotlinx.coroutines.runBlocking {
+                                appsScanner.scanNonSystemApps().also { fresh ->
+                                    _uiState.update { it.copy(installedApps = fresh) }
+                                }
+                            }
+                        }
+                    },
                     uiStateProvider = { _uiState.value },
                     onConfigUpdated = {
                         TVProxyVpnService.reloadIfRunning(app)
@@ -103,6 +130,9 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     },
                     onToggleVpn = {
                         toggleVpnFromLan()
+                    },
+                    onCheckServices = {
+                        checkAllServices()
                     }
                 )
                 server.start()
@@ -308,6 +338,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
     fun testAllNodesDelay() {
         val currentNodes = _uiState.value.nodes
         if (currentNodes.isEmpty() || _uiState.value.isTestingAllDelays) return
+        if (_uiState.value.vpnState != VpnState.RUNNING) return
 
         viewModelScope.launch {
             _uiState.update { state ->
@@ -317,26 +348,121 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
 
-            val updatedDelays: Map<String, Int?> = coroutineScope {
+            // 限制 8 并发防止低功耗电视路由器打满，每测完一个节点即刻回写 UI（实时渐进反馈）
+            val semaphore = Semaphore(8)
+            coroutineScope {
                 currentNodes.map { node ->
                     async(Dispatchers.IO) {
-                        node.name to apiClient.testProxyDelay(node.name)
+                        val measured = semaphore.withPermit {
+                            apiClient.testProxyDelay(
+                                nodeName = node.name,
+                                timeoutMs = 3500
+                            )
+                        }
+                        val finalDelay = measured ?: -1
+                        _uiState.update { state ->
+                            state.copy(
+                                nodes = state.nodes.map { item ->
+                                    if (item.name == node.name) {
+                                        item.copy(delayMs = finalDelay, isTesting = false)
+                                    } else {
+                                        item
+                                    }
+                                }
+                            )
+                        }
                     }
-                }.awaitAll().toMap()
+                }.awaitAll()
             }
 
             _uiState.update { state ->
                 state.copy(
                     isTestingAllDelays = false,
-                    nodes = state.nodes.map { node ->
-                        node.copy(
-                            delayMs = updatedDelays[node.name],
-                            isTesting = false
-                        )
+                    nodes = state.nodes.map { it.copy(isTesting = false) }
+                )
+            }
+        }
+    }
+
+    fun checkAllServices() {
+        if (_uiState.value.isCheckingServices) return
+        viewModelScope.launch {
+            val targets = _uiState.value.serviceChecks.ifEmpty { ConnectivityChecker.defaultServices() }
+            _uiState.update { state ->
+                state.copy(
+                    isCheckingServices = true,
+                    serviceChecks = targets.map {
+                        it.copy(status = ServiceCheckStatus.CHECKING, latencyMs = null, detail = "检测中...")
+                    }
+                )
+            }
+
+            coroutineScope {
+                targets.map { item ->
+                    async(Dispatchers.IO) {
+                        val checked = ConnectivityChecker.probeService(item)
+                        _uiState.update { state ->
+                            state.copy(
+                                serviceChecks = state.serviceChecks.map { cur ->
+                                    if (cur.id == checked.id) checked else cur
+                                }
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            _uiState.update { it.copy(isCheckingServices = false) }
+        }
+    }
+
+    fun checkSingleService(serviceId: String) {
+        val target = _uiState.value.serviceChecks.firstOrNull { it.id == serviceId } ?: return
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    serviceChecks = state.serviceChecks.map {
+                        if (it.id == serviceId) {
+                            it.copy(status = ServiceCheckStatus.CHECKING, latencyMs = null, detail = "检测中...")
+                        } else {
+                            it
+                        }
+                    }
+                )
+            }
+            val checked = ConnectivityChecker.probeService(target)
+            _uiState.update { state ->
+                state.copy(
+                    serviceChecks = state.serviceChecks.map {
+                        if (it.id == serviceId) checked else it
                     }
                 )
             }
         }
+    }
+
+    fun cycleSplitTunnelMode() {
+        val current = configRepository.splitTunnelConfig.value
+        val nextMode = when (current.mode) {
+            SplitTunnelMode.GLOBAL -> SplitTunnelMode.WHITELIST
+            SplitTunnelMode.WHITELIST -> SplitTunnelMode.BLACKLIST
+            SplitTunnelMode.BLACKLIST -> SplitTunnelMode.GLOBAL
+        }
+        configRepository.saveSplitTunnelConfig(current.copy(mode = nextMode))
+        TVProxyVpnService.reloadIfRunning(app)
+    }
+
+    fun toggleSplitTunnelPackage(packageName: String) {
+        val current = configRepository.splitTunnelConfig.value
+        val nextPackages = if (packageName in current.packages) {
+            current.packages - packageName
+        } else {
+            current.packages + packageName
+        }
+        configRepository.saveSplitTunnelConfig(
+            SplitTunnelConfig(mode = current.mode, packages = nextPackages)
+        )
+        TVProxyVpnService.reloadIfRunning(app)
     }
 
     fun openQrDialog() {

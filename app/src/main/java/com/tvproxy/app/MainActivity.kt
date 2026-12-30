@@ -60,7 +60,12 @@ class MainActivity : ComponentActivity() {
                     onOpenQrDialog = viewModel::openQrDialog,
                     onDismissQrDialog = viewModel::dismissQrDialog,
                     onCycleOutboundMode = viewModel::cycleOutboundMode,
-                    onSelectProfile = viewModel::selectProfile
+                    onSelectProfile = viewModel::selectProfile,
+                    onCheckAllServices = viewModel::checkAllServices,
+                    onCheckSingleService = viewModel::checkSingleService,
+                    onRefreshInstalledApps = viewModel::refreshInstalledApps,
+                    onCycleSplitTunnelMode = viewModel::cycleSplitTunnelMode,
+                    onToggleSplitTunnelPackage = viewModel::toggleSplitTunnelPackage
                 )
             }
         }

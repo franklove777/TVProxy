@@ -440,7 +440,7 @@ object SubscriptionConverter {
         put("mtu", 9000)
         put("auto_route", true)
         put("strict_route", false)
-        put("stack", "system")
+        put("stack", "gvisor")
     }
 
     private fun buildSingBoxConfigFromOutbounds(proxyOutbounds: List<JSONObject>): JSONObject {

@@ -212,6 +212,9 @@ fun MasterControlPanel(
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
+                    val fastestNode = uiState.nodes
+                        .filter { (it.delayMs ?: -1) > 0 }
+                        .minByOrNull { it.delayMs ?: Int.MAX_VALUE }
                     Text(
                         text = if (uiState.isTestingAllDelays) "正在测速..." else "全部节点测速",
                         color = TVProxyColors.TextPrimary,
@@ -219,9 +222,16 @@ fun MasterControlPanel(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = if (isRunning) "通过 127.0.0.1:9090 并发测试延迟" else "开启代理后可用",
+                        text = when {
+                            uiState.isTestingAllDelays -> "并发探测中，结果实时刷新"
+                            !isRunning -> "请先开启代理后测速"
+                            fastestNode != null -> "最快：${fastestNode.name} (${fastestNode.delayMs} ms)"
+                            else -> "按 OK 并发测试全部节点延迟"
+                        },
                         color = TVProxyColors.TextSecondary,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

@@ -13,6 +13,7 @@ import com.tvproxy.app.core.CidrAddress
 import com.tvproxy.app.core.TunConfig
 import com.tvproxy.app.core.VpnHostCallback
 import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.Notification
@@ -20,21 +21,14 @@ import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
+import java.net.Inet6Address
 import java.net.InetSocketAddress
+import java.net.InterfaceAddress
 import java.net.NetworkInterface
 
 /**
  * sing-box `libbox.aar` 与 Android 原生 `VpnService`（通过 [VpnHostCallback]）之间的桥接层。
  * 仅存在于 `src/singbox` source set 中，避免 `mihomo` flavor 编译时产生 `libbox` 依赖污染。
- *
- * 职责：
- * 1. `openTun(options)`：将 `libbox.TunOptions` 转换为通用 [TunConfig] 并回调宿主创建 TUN 网卡返回 fd。
- * 2. `autoDetectInterfaceControl(fd)`：调用 `VpnService.protect(fd)` 防止内核出站流量回环。
- * 3. `startDefaultInterfaceMonitor` / `closeDefaultInterfaceMonitor`：监听系统默认物理网卡切换。
- * 4. `findConnectionOwner` / `packageNameByUid` / `uidByPackageName`：供内核按应用归属匹配路由规则。
- *
- * 注意：不同主版本的 sing-box `libbox.aar` 在个别可选方法签名上可能略有演进，
- * 若升级 libbox 后出现 `overrides nothing`，按目标 AAR 的 `PlatformInterface` 增删对应方法即可。
  */
 class LibboxPlatformBridge(
     private val vpnHost: VpnHostCallback
@@ -115,7 +109,6 @@ class LibboxPlatformBridge(
     }
 
     override fun useProcFS(): Boolean {
-        // Android 10+ 限制读取 /proc/net，改由 ConnectivityManager.getConnectionOwnerUid 查询
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
     }
 
@@ -163,6 +156,16 @@ class LibboxPlatformBridge(
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        // 先同步上报当前活跃物理网卡，确保 sing-box 启动瞬间即可解析默认出站接口
+        runCatching {
+            connectivityManager.activeNetwork?.let { active ->
+                val caps = connectivityManager.getNetworkCapabilities(active)
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    updateDefaultInterface(active, listener)
+                }
+            }
+        }
+
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -200,24 +203,72 @@ class LibboxPlatformBridge(
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
-        val interfaces = runCatching {
+        val networkInterfaces = runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
         }.getOrDefault(emptyList())
 
-        val libboxInterfaces = interfaces.mapNotNull { netIf ->
+        val libboxInterfaces = mutableListOf<io.nekohasekai.libbox.NetworkInterface>()
+        val allNetworks = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
+
+        for (network in allNetworks) {
             runCatching {
-                io.nekohasekai.libbox.NetworkInterface().apply {
+                val linkProperties = connectivityManager.getLinkProperties(network) ?: return@runCatching
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: return@runCatching
+                val ifName = linkProperties.interfaceName ?: return@runCatching
+                val netIf = networkInterfaces.find { it.name == ifName } ?: return@runCatching
+
+                val boxIf = io.nekohasekai.libbox.NetworkInterface().apply {
+                    name = ifName
                     index = netIf.index
-                    mtu = netIf.mtu
-                    name = netIf.name
+                    mtu = runCatching { netIf.mtu }.getOrDefault(1500)
+                    addresses = StringListIterator(
+                        netIf.interfaceAddresses.mapNotNull { it.toCidrPrefix() }
+                    )
+                    dnsServer = StringListIterator(
+                        linkProperties.dnsServers.mapNotNull { it.hostAddress }
+                    )
+                    type = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                        else -> Libbox.InterfaceTypeOther
+                    }
                     var flags = 0
-                    if (netIf.isUp) flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                    }
                     if (netIf.isLoopback) flags = flags or OsConstants.IFF_LOOPBACK
                     if (netIf.isPointToPoint) flags = flags or OsConstants.IFF_POINTOPOINT
                     if (netIf.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
                     this.flags = flags
+                    metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                 }
-            }.getOrNull()
+                libboxInterfaces.add(boxIf)
+            }
+        }
+
+        // 若系统 allNetworks 未返回任何有效接口，降级枚举普通 NetworkInterface
+        if (libboxInterfaces.isEmpty()) {
+            networkInterfaces.forEach { netIf ->
+                runCatching {
+                    val boxIf = io.nekohasekai.libbox.NetworkInterface().apply {
+                        index = netIf.index
+                        mtu = runCatching { netIf.mtu }.getOrDefault(1500)
+                        name = netIf.name
+                        addresses = StringListIterator(
+                            netIf.interfaceAddresses.mapNotNull { it.toCidrPrefix() }
+                        )
+                        dnsServer = StringListIterator(emptyList())
+                        var flags = 0
+                        if (netIf.isUp) flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                        if (netIf.isLoopback) flags = flags or OsConstants.IFF_LOOPBACK
+                        if (netIf.isPointToPoint) flags = flags or OsConstants.IFF_POINTOPOINT
+                        if (netIf.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
+                        this.flags = flags
+                    }
+                    libboxInterfaces.add(boxIf)
+                }
+            }
         }
 
         return object : NetworkInterfaceIterator {
@@ -237,13 +288,7 @@ class LibboxPlatformBridge(
 
     override fun localDNSTransport(): LocalDNSTransport? = null
 
-    override fun systemCertificates(): StringIterator {
-        return object : StringIterator {
-            override fun hasNext(): Boolean = false
-            override fun len(): Int = 0
-            override fun next(): String = ""
-        }
-    }
+    override fun systemCertificates(): StringIterator = StringListIterator(emptyList())
 
     override fun sendNotification(notification: Notification) {
         Log.i(TAG, "sing-box notification [${notification.title}]: ${notification.body}")
@@ -258,6 +303,23 @@ class LibboxPlatformBridge(
         val caps = connectivityManager.getNetworkCapabilities(network)
         val isExpensive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
         listener.updateDefaultInterface(interfaceName, interfaceIndex, isExpensive, false)
+    }
+
+    private fun InterfaceAddress.toCidrPrefix(): String? {
+        val addr = address ?: return null
+        val host = if (addr is Inet6Address) {
+            runCatching { Inet6Address.getByAddress(addr.address).hostAddress }.getOrNull()
+        } else {
+            addr.hostAddress
+        } ?: return null
+        return "$host/$networkPrefixLength"
+    }
+
+    private class StringListIterator(private val items: List<String>) : StringIterator {
+        private var cursor = 0
+        override fun len(): Int = items.size
+        override fun hasNext(): Boolean = cursor < items.size
+        override fun next(): String = items[cursor++]
     }
 
     companion object {

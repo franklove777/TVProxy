@@ -112,6 +112,26 @@ data class SubscriptionProfile(
 )
 
 /**
+ * 外网与常用海外服务连通性检测状态（对标 FlClash 服务状态面板）
+ */
+enum class ServiceCheckStatus {
+    IDLE,
+    CHECKING,
+    AVAILABLE,
+    FAILED
+}
+
+data class ServiceCheckResult(
+    val id: String,
+    val name: String,
+    val probeUrl: String,
+    val status: ServiceCheckStatus = ServiceCheckStatus.IDLE,
+    val latencyMs: Int? = null,
+    val region: String = "",
+    val detail: String = ""
+)
+
+/**
  * 顶部状态栏与主屏幕聚合 UI 状态
  */
 data class TVProxyUiState(
@@ -124,6 +144,8 @@ data class TVProxyUiState(
     val activeProfileId: String? = null,
     val outboundMode: OutboundMode = OutboundMode.RULE,
     val nodes: List<ProxyNode> = emptyList(),
+    val serviceChecks: List<ServiceCheckResult> = emptyList(),
+    val isCheckingServices: Boolean = false,
     val traffic: TrafficStats = TrafficStats(),
     val connections: ConnectionSummary = ConnectionSummary(),
     val splitTunnelConfig: SplitTunnelConfig = SplitTunnelConfig(),

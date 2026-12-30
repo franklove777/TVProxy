@@ -48,9 +48,11 @@ fun QrConfigDialog(
     installedAppCount: Int,
     onDismiss: () -> Unit,
     activeProfileName: String = "默认配置",
-    syncedNodeCount: Int = 0
+    syncedNodeCount: Int = 0,
+    onOpenTvApps: (() -> Unit)? = null
 ) {
     val closeButtonFocusRequester = remember { FocusRequester() }
+    val appsButtonFocusRequester = remember { FocusRequester() }
     val qrBitmap = remember(lanServerUrl) {
         QrCodeGenerator.generateQrBitmap(lanServerUrl, sizePx = 420)
     }
@@ -154,32 +156,68 @@ fun QrConfigDialog(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                FocusableTvCard(
-                    onClick = onDismiss,
-                    cornerRadius = 12.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .focusRequester(closeButtonFocusRequester)
-                        .focusProperties {
-                            left = FocusRequester.Cancel
-                            right = FocusRequester.Cancel
-                            up = FocusRequester.Cancel
-                            down = FocusRequester.Cancel
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(
+                    if (onOpenTvApps != null) {
+                        FocusableTvCard(
+                            onClick = onOpenTvApps,
+                            cornerRadius = 12.dp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                                .focusRequester(appsButtonFocusRequester)
+                                .focusProperties {
+                                    left = FocusRequester.Cancel
+                                    right = closeButtonFocusRequester
+                                    up = FocusRequester.Cancel
+                                    down = FocusRequester.Cancel
+                                }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "电视应用 ($installedAppCount)",
+                                    color = TVProxyColors.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    FocusableTvCard(
+                        onClick = onDismiss,
+                        cornerRadius = 12.dp,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp),
-                        contentAlignment = Alignment.Center
+                            .weight(1.2f)
+                            .height(50.dp)
+                            .focusRequester(closeButtonFocusRequester)
+                            .focusProperties {
+                                left = if (onOpenTvApps != null) appsButtonFocusRequester else FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            }
                     ) {
-                        Text(
-                            text = "完成并返回主开关",
-                            color = TVProxyColors.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "完成并返回主开关",
+                                color = TVProxyColors.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }

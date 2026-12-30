@@ -19,6 +19,25 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
 
     override fun normalizeAndValidate(rawConfig: String): String {
         val root = JSONObject(rawConfig)
+
+        // Android 非 Root 环境下 system 栈易因内核权限启动失败，自动升级为纯用户态 gvisor 栈
+        val inbounds = root.optJSONArray("inbounds")
+        if (inbounds != null) {
+            for (i in 0 until inbounds.length()) {
+                val inbound = inbounds.optJSONObject(i) ?: continue
+                if (inbound.optString("type").equals("tun", ignoreCase = true)) {
+                    val stack = inbound.optString("stack").lowercase()
+                    if (stack.isBlank() || stack == "system") {
+                        inbound.put("stack", "gvisor")
+                    }
+                    // 移除 sing-box 1.12 中已废弃的 inbound.sniff 字段
+                    if (inbound.has("sniff")) {
+                        inbound.remove("sniff")
+                    }
+                }
+            }
+        }
+
         val experimental = root.optJSONObject("experimental") ?: JSONObject().also {
             root.put("experimental", it)
         }
@@ -64,7 +83,7 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
                   "mtu": 9000,
                   "auto_route": true,
                   "strict_route": false,
-                  "stack": "system"
+                  "stack": "gvisor"
                 }
               ],
               "outbounds": [

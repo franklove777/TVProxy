@@ -167,6 +167,7 @@ private fun ProxyNodeCard(
     val delayColor = when {
         node.isTesting -> TVProxyColors.AccentCyan
         node.delayMs == null -> TVProxyColors.TextSecondary
+        node.delayMs < 0 -> TVProxyColors.StatusRed
         node.delayMs < 150 -> TVProxyColors.StatusGreen
         node.delayMs < 350 -> TVProxyColors.StatusAmber
         else -> TVProxyColors.StatusRed
@@ -175,6 +176,7 @@ private fun ProxyNodeCard(
     val delayText = when {
         node.isTesting -> "测速中..."
         node.delayMs == null -> "-- ms"
+        node.delayMs < 0 -> "超时"
         else -> "${node.delayMs} ms"
     }
 

@@ -124,10 +124,12 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
     }
 
     override fun onDestroy() {
-        // 先取消协程再同步释放内核与 TUN fd，避免异步 stop 被 cancel 掉造成泄漏
+        // 先取消协程再同步释放内核与 TUN fd，避免异步 stop 被 cancel 掉造成泄漏；
+        // 若当前为 ERROR 状态，保留具体错误文案以便用户在电视/手机端看到失败原因
         serviceScope.cancel()
         closeResourcesSafely()
-        if (VpnStateHolder.state.value != VpnState.STOPPED) {
+        val currentState = VpnStateHolder.state.value
+        if (currentState != VpnState.STOPPED && currentState != VpnState.ERROR) {
             VpnStateHolder.update(VpnState.STOPPED, "代理已停止")
         }
         super.onDestroy()
@@ -209,12 +211,16 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
             .setSession(config.sessionName)
             .setMtu(config.mtu.takeIf { it > 0 } ?: DEFAULT_MTU)
 
-        // 1. 写入 IPv4 / IPv6 TUN 网卡地址
-        config.inet4Addresses.forEach { prefix ->
-            builder.addAddress(prefix.address, prefix.prefixLength)
-        }
-        config.inet6Addresses.forEach { prefix ->
-            builder.addAddress(prefix.address, prefix.prefixLength)
+        // 1. 写入 IPv4 / IPv6 TUN 网卡地址（兜底默认 172.19.0.1/30 防止空地址导致 establish 失败）
+        if (config.inet4Addresses.isEmpty() && config.inet6Addresses.isEmpty()) {
+            builder.addAddress("172.19.0.1", 30)
+        } else {
+            config.inet4Addresses.forEach { prefix ->
+                builder.addAddress(prefix.address, prefix.prefixLength)
+            }
+            config.inet6Addresses.forEach { prefix ->
+                builder.addAddress(prefix.address, prefix.prefixLength)
+            }
         }
 
         // 2. 配置路由表（支持 autoRoute、DNS 以及排除局域网网段）

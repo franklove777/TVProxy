@@ -34,7 +34,8 @@ class LanConfigServer(
     private val onOutboundModeUpdated: (OutboundMode) -> Unit = {},
     private val onSelectNode: (String) -> Boolean = { false },
     private val onTestAllDelays: () -> Unit = {},
-    private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" }
+    private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
+    private val onCheckServices: () -> Unit = {}
 ) : NanoHTTPD("0.0.0.0", port) {
 
     override fun serve(session: IHTTPSession): Response {
@@ -65,6 +66,8 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/nodes/select" -> handleSelectNode(session)
                 method == Method.POST && uri == "/api/nodes/test-all" -> handleTestAllNodes()
                 method == Method.POST && uri == "/api/vpn/toggle" -> handleToggleVpn()
+                method == Method.GET && uri == "/api/services" -> handleGetServices()
+                method == Method.POST && uri == "/api/services/check" -> handleCheckServices()
                 else -> jsonResponse(
                     Response.Status.NOT_FOUND,
                     JSONObject().put("error", "Not Found: $uri")
@@ -529,6 +532,37 @@ class LanConfigServer(
         return jsonResponse(
             if (ok) Response.Status.OK else Response.Status.BAD_REQUEST,
             JSONObject().put("ok", ok).put("message", message).put("error", if (ok) "" else message)
+        )
+    }
+
+    private fun handleGetServices(): Response {
+        val ui = uiStateProvider()
+        val arr = JSONArray().apply {
+            ui.serviceChecks.forEach { svc ->
+                put(
+                    JSONObject()
+                        .put("id", svc.id)
+                        .put("name", svc.name)
+                        .put("status", svc.status.name)
+                        .put("latencyMs", svc.latencyMs ?: JSONObject.NULL)
+                        .put("region", svc.region)
+                        .put("detail", svc.detail)
+                )
+            }
+        }
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("isChecking", ui.isCheckingServices)
+                .put("services", arr)
+        )
+    }
+
+    private fun handleCheckServices(): Response {
+        onCheckServices()
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject().put("ok", true).put("message", "已开始检测 Google / 流媒体 / AI 外网连通状态")
         )
     }
 
@@ -1115,6 +1149,14 @@ class LanConfigServer(
                   </div>
 
                   <div class="card">
+                    <div class="card-title">
+                      <span>外网与服务连通检测</span>
+                      <button class="mini-btn" style="width:auto;padding:0 12px;font-size:12px;font-weight:700" onclick="triggerServiceCheck()">一键检测</button>
+                    </div>
+                    <div id="serviceGrid" class="node-grid"></div>
+                  </div>
+
+                  <div class="card">
                     <div class="card-title"><span>快捷导入</span></div>
                     <div class="quick-cta-row">
                       <button class="btn" onclick="openUrlImportModal()">URL 导入订阅</button>
@@ -1158,8 +1200,11 @@ class LanConfigServer(
 
                   <div class="card">
                     <div class="card-title">
-                      <span>电视非系统应用</span>
-                      <span id="selectedAppCount">已选 0 个</span>
+                      <span>电视应用列表</span>
+                      <div style="display:flex;align-items:center;gap:8px">
+                        <span id="selectedAppCount">已选 0 个</span>
+                        <button class="mini-btn" style="width:auto;padding:0 10px;font-size:12px;font-weight:600" onclick="loadApps(true)">刷新</button>
+                      </div>
                     </div>
                     <input class="input" id="appSearch" placeholder="搜索应用名称或包名..." oninput="renderApps()" />
                     <div class="app-list" id="appList">正在读取 TV 应用列表...</div>
@@ -1328,8 +1373,9 @@ class LanConfigServer(
                   ['profiles', 'proxies', 'dashboard', 'split'].forEach(t => {
                     document.getElementById('tab-' + t).style.display = t === tab ? 'block' : 'none';
                   });
-                  if (tab === 'proxies') loadNodes();
-                  if (tab === 'dashboard') loadStatus();
+                  if (tab === 'proxies') loadNodes().catch(() => {});
+                  if (tab === 'dashboard') { loadStatus().catch(() => {}); loadServices().catch(() => {}); }
+                  if (tab === 'split') loadApps(false).catch(() => {});
                 }
 
                 function closeSheets() {
@@ -1475,8 +1521,13 @@ class LanConfigServer(
                     let delayCls = 'delay-none', delayTxt = '-- ms';
                     if (n.isTesting) { delayTxt = '测速中...'; }
                     else if (n.delayMs != null) {
-                      delayTxt = n.delayMs + ' ms';
-                      delayCls = n.delayMs < 150 ? 'delay-good' : (n.delayMs < 350 ? 'delay-mid' : 'delay-bad');
+                      if (n.delayMs < 0) {
+                        delayTxt = '超时';
+                        delayCls = 'delay-bad';
+                      } else {
+                        delayTxt = n.delayMs + ' ms';
+                        delayCls = n.delayMs < 150 ? 'delay-good' : (n.delayMs < 350 ? 'delay-mid' : 'delay-bad');
+                      }
                     }
                     return '<div class="node-card ' + (n.isSelected ? 'active' : '') + '" onclick="selectNodeByIndex(' + idx + ')">' +
                       '<div class="node-name">' + escapeHtml(n.name) + '</div>' +
@@ -1517,6 +1568,51 @@ class LanConfigServer(
                   const data = await res.json();
                   showToast(data.message || data.error || '已操作');
                   setTimeout(loadStatus, 900);
+                }
+
+                async function loadServices() {
+                  const data = await (await fetch('/api/services')).json();
+                  const list = data.services || [];
+                  const grid = document.getElementById('serviceGrid');
+                  if (!grid) return;
+                  grid.innerHTML = list.map(s => {
+                    let cls = 'delay-none', label = '待检测';
+                    if (s.status === 'CHECKING') { label = '检测中...'; }
+                    else if (s.status === 'AVAILABLE') {
+                      cls = 'delay-good';
+                      label = (s.region ? s.region + ' · ' : '可达 · ') + (s.latencyMs ? s.latencyMs + 'ms' : 'OK');
+                    } else if (s.status === 'FAILED') {
+                      cls = 'delay-bad';
+                      label = s.detail || '失败';
+                    }
+                    return '<div class="node-card" style="min-height:62px;padding:10px 12px">' +
+                      '<div class="node-name" style="font-size:13px">' + escapeHtml(s.name) + '</div>' +
+                      '<div class="node-foot" style="margin-top:4px"><span class="' + cls + '">' + escapeHtml(label) + '</span></div>' +
+                    '</div>';
+                  }).join('');
+                }
+
+                async function triggerServiceCheck() {
+                  const res = await fetch('/api/services/check', { method: 'POST' });
+                  const data = await res.json();
+                  showToast(data.message || '开始检测外网服务');
+                  loadServices().catch(() => {});
+                  setTimeout(() => loadServices().catch(() => {}), 2000);
+                  setTimeout(() => loadServices().catch(() => {}), 4500);
+                }
+
+                async function loadApps(showFeedback) {
+                  try {
+                    const appsResp = await (await fetch('/api/apps')).json();
+                    allApps = appsResp.apps || [];
+                    selectedPkgs = new Set(appsResp.selectedPackages || []);
+                    setMode(appsResp.mode || 'GLOBAL');
+                    renderApps();
+                    if (showFeedback) showToast('已刷新电视应用（共 ' + allApps.length + ' 个）');
+                  } catch (e) {
+                    document.getElementById('appList').innerHTML =
+                      '<div style="padding:18px;color:#d9383a;text-align:center;font-size:13px">读取应用列表失败，请点击右上角刷新重试</div>';
+                  }
                 }
 
                 function renderOutboundMode(mode) {
@@ -1769,15 +1865,11 @@ class LanConfigServer(
                 }
 
                 async function bootstrap() {
-                  await Promise.all([loadProfiles(), loadStatus(), loadNodes()]);
-                  const appsResp = await (await fetch('/api/apps')).json();
-                  allApps = appsResp.apps || [];
-                  selectedPkgs = new Set(appsResp.selectedPackages || []);
-                  setMode(appsResp.mode || 'GLOBAL');
-                  renderApps();
+                  await Promise.allSettled([loadProfiles(), loadStatus(), loadNodes(), loadServices(), loadApps(false)]);
                   setInterval(() => {
                     loadStatus().catch(() => {});
                     if (activeTab === 'proxies') loadNodes().catch(() => {});
+                    if (activeTab === 'dashboard') loadServices().catch(() => {});
                   }, 3000);
                 }
 
