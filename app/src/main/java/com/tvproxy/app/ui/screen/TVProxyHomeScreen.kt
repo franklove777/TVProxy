@@ -18,9 +18,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -92,6 +95,12 @@ enum class DashboardModuleType(
         title = "节点延迟",
         subtitle = "当前节点延迟与测速",
         defaultEnabled = true
+    ),
+    ACTIVE_PROFILE(
+        id = "active_profile",
+        title = "当前订阅",
+        subtitle = "订阅档案、流量与节点数",
+        defaultEnabled = false
     ),
     CONNECTION_STATS(
         id = "connection_stats",
@@ -188,6 +197,7 @@ fun TVProxyHomeScreen(
     val testDelayFocusRequester = remember { FocusRequester() }
     val qrConfigFocusRequester = remember { FocusRequester() }
     val firstNodeFocusRequester = remember { FocusRequester() }
+    val themeToggleFocusRequester = remember { FocusRequester() }
     val dashboardConfigFocusRequester = remember { FocusRequester() }
     val moduleFocusRequesters = remember {
         DashboardModuleType.entries.associateWith { FocusRequester() }
@@ -196,9 +206,11 @@ fun TVProxyHomeScreen(
     val enabledModules = remember(moduleConfigs) {
         moduleConfigs.filter { it.enabled }
     }
-    // 自由看板横向焦点序列：已启用模块卡片 + 末尾常驻「配置看板」入口（始终至少包含 1 个可聚焦节点）
+    // 自由看板横向焦点序列：已启用模块卡片 + 常驻「深浅主题切换」 + 常驻「配置看板」入口
     val dashboardRowRequesters = remember(enabledModules) {
-        enabledModules.map { moduleFocusRequesters.getValue(it.type) } + dashboardConfigFocusRequester
+        enabledModules.map { moduleFocusRequesters.getValue(it.type) } +
+            themeToggleFocusRequester +
+            dashboardConfigFocusRequester
     }
 
     // 主控面板按上键 -> 看板最左侧卡片（全部隐藏时直达「配置看板」）
@@ -257,7 +269,7 @@ fun TVProxyHomeScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 区域二：可模块化自由看板（动态渲染勾选与排序后的卡片 + 常驻配置入口）
+            // 区域二：可模块化自由看板（动态渲染勾选与排序后的卡片 + 常驻主题切换与配置入口）
             ModularDashboardStrip(
                 uiState = uiState,
                 enabledModules = enabledModules,
@@ -267,6 +279,7 @@ fun TVProxyHomeScreen(
                 firstNodeFocusRequester = if (uiState.nodes.isNotEmpty()) firstNodeFocusRequester else null,
                 onOpenQrDialog = onOpenQrDialog,
                 onTestAllDelays = onTestAllDelays,
+                onToggleTheme = { TVProxyColors.toggleMode(context) },
                 onOpenDashboardConfig = { isDashboardConfigVisible = true }
             )
 
@@ -364,6 +377,7 @@ private fun ModularDashboardStrip(
     firstNodeFocusRequester: FocusRequester?,
     onOpenQrDialog: () -> Unit,
     onTestAllDelays: () -> Unit,
+    onToggleTheme: () -> Unit,
     onOpenDashboardConfig: () -> Unit
 ) {
     Row(
@@ -380,7 +394,7 @@ private fun ModularDashboardStrip(
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(16.dp))
                     .background(TVProxyColors.Surface)
-                    .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(16.dp))
+                    .border(1.5.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(16.dp))
                     .padding(horizontal = 20.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
@@ -408,7 +422,8 @@ private fun ModularDashboardStrip(
                     uiState = uiState,
                     onClick = {
                         when (config.type) {
-                            DashboardModuleType.OPERATION_MODE -> onOpenQrDialog()
+                            DashboardModuleType.OPERATION_MODE,
+                            DashboardModuleType.ACTIVE_PROFILE -> onOpenQrDialog()
                             DashboardModuleType.NODE_DELAY -> {
                                 if (uiState.vpnState == VpnState.RUNNING && !uiState.isTestingAllDelays) {
                                     onTestAllDelays()
@@ -432,19 +447,69 @@ private fun ModularDashboardStrip(
             }
         }
 
-        // 常驻「配置看板」触发卡片
-        val configIndex = rowRequesters.lastIndex
-        val configRequester = rowRequesters[configIndex]
-        val configLeftTarget = if (configIndex > 0) {
-            rowRequesters[configIndex - 1]
-        } else {
-            FocusRequester.Cancel
-        }
-        val configDownTarget = if (enabledModules.isEmpty()) {
+        // 常驻「暖白明亮 / 护眼深灰」一键主题切换卡片
+        val themeIndex = rowRequesters.lastIndex - 1
+        val themeRequester = rowRequesters[themeIndex]
+        val themeLeftTarget = if (themeIndex > 0) rowRequesters[themeIndex - 1] else FocusRequester.Cancel
+        val themeRightTarget = rowRequesters[rowRequesters.lastIndex]
+        val themeDownTarget = if (enabledModules.isEmpty()) {
             masterSwitchFocusRequester
         } else {
             firstNodeFocusRequester ?: masterSwitchFocusRequester
         }
+
+        FocusableTvCard(
+            onClick = onToggleTheme,
+            cornerRadius = 16.dp,
+            focusedBorderColor = TVProxyColors.FocusBorder,
+            focusedBorderWidth = TVProxyFocusTokens.FocusBorderWidth,
+            modifier = Modifier
+                .width(106.dp)
+                .fillMaxHeight()
+                .focusRequester(themeRequester)
+                .focusProperties {
+                    up = FocusRequester.Cancel
+                    left = themeLeftTarget
+                    right = themeRightTarget
+                    down = themeDownTarget
+                }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.Start
+            ) {
+                Icon(
+                    imageVector = if (TVProxyColors.isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                    contentDescription = "切换主题",
+                    tint = TVProxyColors.StatusAmber,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column {
+                    Text(
+                        text = TVProxyColors.mode.label,
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "OK 切主题",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // 常驻「配置看板」触发卡片
+        val configIndex = rowRequesters.lastIndex
+        val configRequester = rowRequesters[configIndex]
+        val configLeftTarget = rowRequesters[themeIndex]
+        val configDownTarget = firstNodeFocusRequester ?: masterSwitchFocusRequester
 
         FocusableTvCard(
             onClick = onOpenDashboardConfig,
@@ -452,7 +517,7 @@ private fun ModularDashboardStrip(
             focusedBorderColor = TVProxyColors.FocusBorderWhite,
             focusedBorderWidth = TVProxyFocusTokens.FocusBorderWidth,
             modifier = Modifier
-                .width(if (enabledModules.isEmpty()) 176.dp else 138.dp)
+                .width(128.dp)
                 .fillMaxHeight()
                 .focusRequester(configRequester)
                 .focusProperties {
@@ -465,24 +530,24 @@ private fun ModularDashboardStrip(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.Start
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Widgets,
                         contentDescription = "配置看板",
                         tint = if (isFocused) TVProxyColors.FocusBorderWhite else TVProxyColors.AccentCyan,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                     Text(
                         text = "配置看板",
                         color = TVProxyColors.TextPrimary,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
@@ -497,7 +562,7 @@ private fun ModularDashboardStrip(
                         maxLines = 1
                     )
                     Text(
-                        text = "按 OK 增减与排序",
+                        text = "OK 增减排序",
                         color = TVProxyColors.TextSecondary,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -588,6 +653,21 @@ private fun DashboardModuleCard(
                 else -> TVProxyColors.StatusRed
             }
             secondaryValue = "节点：${uiState.selectedNodeName}"
+        }
+
+        DashboardModuleType.ACTIVE_PROFILE -> {
+            val activeProfile = uiState.profiles.firstOrNull { it.id == uiState.activeProfileId }
+            icon = Icons.Rounded.Cloud
+            iconTint = TVProxyColors.AccentCyan
+            badgeText = "${uiState.profiles.size} 订阅"
+            badgeColor = TVProxyColors.AccentCyan
+            primaryValue = uiState.activeProfileName
+            primaryColor = TVProxyColors.TextPrimary
+            secondaryValue = if (activeProfile != null && activeProfile.totalBytes > 0) {
+                "${formatBytes(activeProfile.usedBytes)} / ${formatBytes(activeProfile.totalBytes)}"
+            } else {
+                "共 ${activeProfile?.nodeCount ?: uiState.nodes.size} 节点 · OK 扫码管理"
+            }
         }
 
         DashboardModuleType.CONNECTION_STATS -> {
@@ -791,7 +871,7 @@ private fun DashboardModuleConfigDialog(
             Spacer(modifier = Modifier.height(14.dp))
 
             // 模块配置列表（每行固定：勾选开关 + 前移 + 后移）
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 moduleConfigs.forEachIndexed { rowIndex, config ->
                     val canMoveUp = rowIndex > 0
                     val canMoveDown = rowIndex < rowCount - 1
@@ -799,7 +879,7 @@ private fun DashboardModuleConfigDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(60.dp),
+                            .height(52.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -886,7 +966,7 @@ private fun DashboardModuleConfigDialog(
                                             if (config.enabled) {
                                                 TVProxyColors.StatusGreen.copy(alpha = 0.16f)
                                             } else {
-                                                Color.White.copy(alpha = 0.06f)
+                                                TVProxyColors.PillBackground
                                             }
                                         )
                                         .padding(horizontal = 10.dp, vertical = 4.dp)

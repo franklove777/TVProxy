@@ -117,8 +117,8 @@ fun MasterControlPanel(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(
-                                if (isFocused) Color.White.copy(alpha = 0.16f)
-                                else Color.White.copy(alpha = 0.06f)
+                                if (isFocused) TVProxyColors.PillBackgroundFocused
+                                else TVProxyColors.PillBackground
                             )
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
@@ -126,7 +126,7 @@ fun MasterControlPanel(
                             text = if (isRunning) "按 OK 断开" else "按 OK 启动",
                             color = TVProxyColors.TextPrimary,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
@@ -146,7 +146,7 @@ fun MasterControlPanel(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "当前节点：${uiState.selectedNodeName}",
+                        text = "当前订阅：${uiState.activeProfileName} · ${uiState.selectedNodeName}",
                         color = TVProxyColors.TextSecondary,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -243,13 +243,13 @@ fun MasterControlPanel(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "手机扫码配置 / 分流",
+                        text = "手机扫码导入订阅 / 分流",
                         color = TVProxyColors.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "已扫描 ${uiState.installedApps.size} 个非系统应用",
+                        text = "URL/二维码导入 · ${uiState.installedApps.size} 个应用",
                         color = TVProxyColors.TextSecondary,
                         fontSize = 12.sp
                     )

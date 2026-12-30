@@ -75,8 +75,9 @@ fun QrConfigDialog(
             Box(
                 modifier = Modifier
                     .size(230.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(Color.White)
+                    .border(1.5.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(18.dp))
                     .padding(12.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -101,13 +102,13 @@ fun QrConfigDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "手机扫码管理配置与分流",
+                    text = "手机扫码导入订阅与分流",
                     color = TVProxyColors.TextPrimary,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "请确保手机与电视处于同一局域网，扫码或浏览器打开下方地址：",
+                    text = "手机连同一 Wi-Fi 扫码打开，支持 URL 订阅、二维码识别及多配置管理：",
                     color = TVProxyColors.TextSecondary,
                     fontSize = 14.sp
                 )
@@ -115,14 +116,15 @@ fun QrConfigDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(TVProxyColors.Background)
+                        .background(TVProxyColors.SurfaceElevated)
+                        .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(10.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Text(
                         text = lanServerUrl,
-                        color = TVProxyColors.StatusAmber,
+                        color = TVProxyColors.AccentCyan,
                         fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.Bold
                     )
                 }
 

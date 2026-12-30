@@ -70,6 +70,20 @@ data class ConnectionSummary(
 )
 
 /**
+ * 订阅配置档案（对齐 FlClash 配置卡片：名称、订阅链接、已用/总流量、到期时间、更新时间）
+ */
+data class SubscriptionProfile(
+    val id: String,
+    val name: String,
+    val url: String = "",
+    val usedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val expireEpochSec: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val nodeCount: Int = 0
+)
+
+/**
  * 顶部状态栏与主屏幕聚合 UI 状态
  */
 data class TVProxyUiState(
@@ -77,6 +91,9 @@ data class TVProxyUiState(
     val statusMessage: String = "代理未启动",
     val activeGroupName: String = "PROXY",
     val selectedNodeName: String = "未选择",
+    val activeProfileName: String = "默认配置",
+    val profiles: List<SubscriptionProfile> = emptyList(),
+    val activeProfileId: String? = null,
     val nodes: List<ProxyNode> = emptyList(),
     val traffic: TrafficStats = TrafficStats(),
     val connections: ConnectionSummary = ConnectionSummary(),

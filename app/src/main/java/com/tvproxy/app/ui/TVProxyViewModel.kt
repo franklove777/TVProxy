@@ -46,6 +46,9 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiState = MutableStateFlow(
         TVProxyUiState(
+            activeProfileName = configRepository.getActiveProfile()?.name ?: "默认配置",
+            profiles = configRepository.profiles.value,
+            activeProfileId = configRepository.activeProfileId.value,
             splitTunnelConfig = configRepository.splitTunnelConfig.value,
             lanServerUrl = "http://${QrCodeGenerator.getLanIpv4Address()}:${LanConfigServer.DEFAULT_PORT}"
         )
@@ -121,6 +124,24 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     startKernelTelemetry()
                 } else {
                     stopKernelTelemetry()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                configRepository.profiles,
+                configRepository.activeProfileId
+            ) { profiles, activeId ->
+                profiles to activeId
+            }.collect { (profiles, activeId) ->
+                val activeName = profiles.firstOrNull { it.id == activeId }?.name ?: "默认配置"
+                _uiState.update {
+                    it.copy(
+                        profiles = profiles,
+                        activeProfileId = activeId,
+                        activeProfileName = activeName
+                    )
                 }
             }
         }

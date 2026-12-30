@@ -63,9 +63,9 @@ fun ProxyNodeGrid(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(18.dp))
-            .background(TVProxyColors.Surface.copy(alpha = 0.55f))
-            .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(TVProxyColors.SurfaceElevated)
+            .border(1.5.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(20.dp))
             .padding(20.dp)
     ) {
         Row(
@@ -106,7 +106,7 @@ fun ProxyNodeGrid(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "请点击左侧「手机扫码配置」上传 ${BuildConfig.CORE_DISPLAY_NAME} 配置，然后开启代理",
+                        text = "请点击左侧「手机扫码导入订阅」，粘贴链接或识别二维码导入 ${BuildConfig.CORE_DISPLAY_NAME} 订阅",
                         color = TVProxyColors.TextSecondary,
                         fontSize = 14.sp
                     )
@@ -226,7 +226,7 @@ private fun ProxyNodeCard(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(TVProxyColors.Background.copy(alpha = 0.65f))
+                        .background(TVProxyColors.PillBackground)
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(

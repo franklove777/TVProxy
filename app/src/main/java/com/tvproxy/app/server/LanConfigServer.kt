@@ -1,10 +1,13 @@
 package com.tvproxy.app.server
 
+import android.util.Base64
 import android.util.Log
 import com.tvproxy.app.data.ConfigRepository
+import com.tvproxy.app.data.SubscriptionConverter
 import com.tvproxy.app.model.InstalledAppInfo
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
+import com.tvproxy.app.model.SubscriptionProfile
 import com.tvproxy.app.vpn.VpnStateHolder
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
@@ -13,13 +16,11 @@ import org.json.JSONObject
 /**
  * 轻量级局域网 HTTP 配置服务（基于 NanoHTTPD，默认监听 0.0.0.0:8080）。
  *
- * 功能：
- * - `GET /`：返回适配手机浏览器的配置与分流管理页面（无外部 CDN 依赖）。
- * - `GET /api/status`：返回当前 TVProxy 内核类型、VPN 状态、分流模式摘要。
- * - `GET /api/config`：读取当前内核配置（Sing-box JSON / Mihomo YAML）。
- * - `POST /api/config`：接收手机端上传的内核配置并触发回调热重载。
- * - `GET /api/apps`：返回 TV 启动时扫描到的非系统应用列表 + 当前分流白名单/黑名单。
- * - `POST /api/split-tunnel`：接收手机端传来的分流模式与包名列表并触发回调热重载。
+ * 手机端采用 FlClash 暖白 Material 3 风格，支持：
+ * - 多订阅档案管理（URL 订阅拉取、流量与到期日期解析、一键切换、单条/全部刷新、删除）
+ * - 二维码拍照/选图识别导入（内置 ZXing 解码，无需外部 CDN，兼容所有局域网 HTTP 手机浏览器）
+ * - 本地文件导入与高级手动配置编辑（自动兼容 Sing-box JSON / Clash YAML / Base64 节点链接）
+ * - 应用级白名单/黑名单分流管理
  */
 class LanConfigServer(
     port: Int = DEFAULT_PORT,
@@ -43,6 +44,13 @@ class LanConfigServer(
                 method == Method.GET && uri == "/api/status" -> handleGetStatus()
                 method == Method.GET && uri == "/api/config" -> handleGetConfig()
                 method == Method.POST && uri == "/api/config" -> handlePostConfig(session)
+                method == Method.GET && uri == "/api/profiles" -> handleGetProfiles()
+                method == Method.POST && uri == "/api/profiles/import-url" -> handleImportProfileUrl(session)
+                method == Method.POST && uri == "/api/profiles/import-content" -> handleImportProfileContent(session)
+                method == Method.POST && uri == "/api/profiles/select" -> handleSelectProfile(session)
+                method == Method.POST && uri == "/api/profiles/refresh" -> handleRefreshProfile(session)
+                method == Method.POST && uri == "/api/profiles/delete" -> handleDeleteProfile(session)
+                method == Method.POST && uri == "/api/qr/decode" -> handleDecodeQr(session)
                 method == Method.GET && uri == "/api/apps" -> handleGetApps()
                 method == Method.POST && uri == "/api/split-tunnel" -> handlePostSplitTunnel(session)
                 else -> jsonResponse(
@@ -64,6 +72,7 @@ class LanConfigServer(
 
     private fun handleGetStatus(): Response {
         val split = configRepository.splitTunnelConfig.value
+        val activeProfile = configRepository.getActiveProfile()
         val payload = JSONObject().apply {
             put("coreName", configRepository.coreName)
             put("configFormat", configRepository.configFormat)
@@ -72,8 +81,233 @@ class LanConfigServer(
             put("splitMode", split.mode.name)
             put("splitPackageCount", split.packages.size)
             put("installedAppCount", installedAppsProvider().size)
+            put("activeProfileName", activeProfile?.name ?: "默认配置")
+            put("activeProfileNodeCount", activeProfile?.nodeCount ?: 0)
+            put("profileCount", configRepository.profiles.value.size)
         }
         return jsonResponse(Response.Status.OK, payload)
+    }
+
+    private fun handleGetProfiles(): Response {
+        val activeId = configRepository.activeProfileId.value
+        val list = configRepository.profiles.value
+        val arr = JSONArray().apply {
+            list.forEach { put(profileToJson(it)) }
+        }
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("activeProfileId", activeId ?: JSONObject.NULL)
+                .put("profiles", arr)
+        )
+    }
+
+    private fun handleImportProfileUrl(session: IHTTPSession): Response {
+        val body = readRequestBody(session)
+        if (body.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "请求内容不能为空"))
+        }
+        val obj = JSONObject(body)
+        val url = obj.optString("url").trim()
+        val name = obj.optString("name").trim().ifBlank { null }
+        if (url.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "请输入订阅链接 URL"))
+        }
+
+        // 若粘贴的其实是节点分享链接（vmess://、vless:// 等），自动转入内容导入流程
+        val lower = url.lowercase()
+        val result = if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+            configRepository.importProfileFromContent(url, name ?: "分享节点订阅")
+        } else {
+            configRepository.importProfileFromUrl(url, name)
+        }
+
+        return result.fold(
+            onSuccess = { (profile, sourceFormat) ->
+                onConfigUpdated()
+                jsonResponse(
+                    Response.Status.OK,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("profile", profileToJson(profile))
+                        .put(
+                            "message",
+                            "导入成功（$sourceFormat，解析 ${profile.nodeCount} 个节点）并已同步至 TV"
+                        )
+                )
+            },
+            onFailure = { err ->
+                jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", err.message ?: "订阅导入失败")
+                )
+            }
+        )
+    }
+
+    private fun handleImportProfileContent(session: IHTTPSession): Response {
+        val body = readRequestBody(session)
+        if (body.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "导入内容不能为空"))
+        }
+        val obj = JSONObject(body)
+        val content = obj.optString("content").trim()
+        val name = obj.optString("name").trim().ifBlank { null }
+        if (content.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "配置内容不能为空"))
+        }
+
+        return configRepository.importProfileFromContent(content, name).fold(
+            onSuccess = { (profile, sourceFormat) ->
+                onConfigUpdated()
+                jsonResponse(
+                    Response.Status.OK,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("profile", profileToJson(profile))
+                        .put(
+                            "message",
+                            "导入成功（$sourceFormat，解析 ${profile.nodeCount} 个节点）并已同步至 TV"
+                        )
+                )
+            },
+            onFailure = { err ->
+                jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", err.message ?: "配置解析失败")
+                )
+            }
+        )
+    }
+
+    private fun handleSelectProfile(session: IHTTPSession): Response {
+        val obj = JSONObject(readRequestBody(session))
+        val id = obj.optString("id").trim()
+        if (id.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "缺少订阅 ID"))
+        }
+        return configRepository.selectProfile(id).fold(
+            onSuccess = { profile ->
+                onConfigUpdated()
+                jsonResponse(
+                    Response.Status.OK,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("message", "已切换至「${profile.name}」并同步 TV")
+                )
+            },
+            onFailure = { err ->
+                jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject().put("ok", false).put("error", err.message ?: "切换失败")
+                )
+            }
+        )
+    }
+
+    private fun handleRefreshProfile(session: IHTTPSession): Response {
+        val obj = JSONObject(readRequestBody(session))
+        val refreshAll = obj.optBoolean("all", false)
+        if (refreshAll) {
+            val urlProfiles = configRepository.profiles.value.filter { it.url.isNotBlank() }
+            if (urlProfiles.isEmpty()) {
+                return jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject().put("ok", false).put("error", "暂无可在线更新的 URL 订阅")
+                )
+            }
+            var successCount = 0
+            urlProfiles.forEach { p ->
+                if (configRepository.refreshProfile(p.id).isSuccess) successCount++
+            }
+            if (successCount > 0) onConfigUpdated()
+            return jsonResponse(
+                Response.Status.OK,
+                JSONObject()
+                    .put("ok", successCount > 0)
+                    .put("message", "已更新 $successCount / ${urlProfiles.size} 个云端订阅")
+            )
+        }
+
+        val id = obj.optString("id").trim()
+        if (id.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "缺少订阅 ID"))
+        }
+        return configRepository.refreshProfile(id).fold(
+            onSuccess = { profile ->
+                if (configRepository.activeProfileId.value == profile.id) {
+                    onConfigUpdated()
+                }
+                jsonResponse(
+                    Response.Status.OK,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("profile", profileToJson(profile))
+                        .put("message", "已更新「${profile.name}」（${profile.nodeCount} 个节点）")
+                )
+            },
+            onFailure = { err ->
+                jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject().put("ok", false).put("error", err.message ?: "刷新失败")
+                )
+            }
+        )
+    }
+
+    private fun handleDeleteProfile(session: IHTTPSession): Response {
+        val obj = JSONObject(readRequestBody(session))
+        val id = obj.optString("id").trim()
+        val deleted = configRepository.deleteProfile(id)
+        if (!deleted) {
+            return jsonResponse(
+                Response.Status.NOT_FOUND,
+                JSONObject().put("ok", false).put("error", "未找到该订阅")
+            )
+        }
+        onConfigUpdated()
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject().put("ok", true).put("message", "已删除订阅配置")
+        )
+    }
+
+    private fun handleDecodeQr(session: IHTTPSession): Response {
+        val body = readRequestBody(session)
+        if (body.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "未收到二维码图片数据"))
+        }
+        val obj = JSONObject(body)
+        val rawBase64 = obj.optString("imageBase64").trim()
+        if (rawBase64.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "图片内容为空"))
+        }
+        val pureBase64 = rawBase64.substringAfter("base64,", rawBase64)
+        val bytes = runCatching { Base64.decode(pureBase64, Base64.DEFAULT) }
+            .getOrElse {
+                return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "图片 Base64 格式无效"))
+            }
+
+        return SubscriptionConverter.decodeQrFromImageBytes(bytes).fold(
+            onSuccess = { text ->
+                jsonResponse(
+                    Response.Status.OK,
+                    JSONObject().put("ok", true).put("text", text)
+                )
+            },
+            onFailure = { err ->
+                jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", err.message ?: "未识别到二维码，请确保二维码清晰完整")
+                )
+            }
+        )
     }
 
     private fun handleGetConfig(): Response {
@@ -94,7 +328,6 @@ class LanConfigServer(
             )
         }
 
-        // 兼容直接 POST 原文（JSON / YAML）或包装格式 {"config": "..."}
         val rawConfig = runCatching {
             val obj = JSONObject(body)
             if (obj.has("config") && obj.get("config") is String) {
@@ -112,7 +345,7 @@ class LanConfigServer(
                     Response.Status.OK,
                     JSONObject()
                         .put("ok", true)
-                        .put("message", "${configRepository.coreName} 配置已保存，若代理运行中将自动热重载")
+                        .put("message", "${configRepository.coreName} 配置已保存并同步至 TV")
                 )
             },
             onFailure = { err ->
@@ -120,7 +353,7 @@ class LanConfigServer(
                     Response.Status.BAD_REQUEST,
                     JSONObject()
                         .put("ok", false)
-                        .put("error", "${configRepository.configFormat.uppercase()} 配置校验失败: ${err.message}")
+                        .put("error", "配置校验失败: ${err.message}")
                 )
             }
         )
@@ -192,6 +425,19 @@ class LanConfigServer(
         )
     }
 
+    private fun profileToJson(profile: SubscriptionProfile): JSONObject {
+        return JSONObject().apply {
+            put("id", profile.id)
+            put("name", profile.name)
+            put("url", profile.url)
+            put("usedBytes", profile.usedBytes)
+            put("totalBytes", profile.totalBytes)
+            put("expireEpochSec", profile.expireEpochSec)
+            put("updatedAtMs", profile.updatedAtMs)
+            put("nodeCount", profile.nodeCount)
+        }
+    }
+
     private fun readRequestBody(session: IHTTPSession): String {
         val files = HashMap<String, String>()
         session.parseBody(files)
@@ -214,7 +460,6 @@ class LanConfigServer(
             .replace("__CORE_NAME__", configRepository.coreName)
             .replace("__CONFIG_FORMAT__", configRepository.configFormat)
             .replace("__CONFIG_FORMAT_UPPER__", configRepository.configFormat.uppercase())
-            .replace("__CONFIG_ACCEPT__", configRepository.configFileAccept)
         return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
     }
 
@@ -227,107 +472,964 @@ class LanConfigServer(
             <html lang="zh-CN">
             <head>
               <meta charset="UTF-8" />
-              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-              <title>TVProxy 局域网配置台</title>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+              <title>TVProxy 手机配置台</title>
               <style>
-                :root { --bg:#0b1120; --card:#131c31; --accent:#38bdf8; --ok:#34d399; --text:#f1f5f9; --muted:#94a3b8; --border:#23324d; }
-                * { box-sizing:border-box; }
-                body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); padding:16px; }
-                .wrap { max-width:680px; margin:0 auto; }
-                h1 { font-size:22px; margin:0 0 6px; color:var(--accent); }
-                .sub { color:var(--muted); font-size:13px; margin-bottom:16px; }
-                .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; margin-bottom:16px; }
-                .tabs { display:flex; gap:8px; margin-bottom:14px; }
-                .tab { flex:1; padding:10px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--muted); font-weight:600; cursor:pointer; }
-                .tab.active { background:rgba(56,189,248,.16); color:var(--accent); border-color:var(--accent); }
-                textarea { width:100%; min-height:260px; background:#090e1a; color:#e2e8f0; border:1px solid var(--border); border-radius:10px; padding:12px; font-family:ui-monospace,monospace; font-size:12px; }
-                .btn { width:100%; margin-top:12px; padding:12px; border:none; border-radius:10px; background:var(--accent); color:#082f49; font-weight:700; font-size:15px; cursor:pointer; }
-                .btn:active { opacity:.85; }
-                .row { display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
-                .chip { flex:1; min-width:96px; text-align:center; padding:10px 8px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--muted); cursor:pointer; font-size:13px; }
-                .chip.selected { border-color:var(--ok); color:var(--ok); background:rgba(52,211,153,.14); font-weight:700; }
-                .search { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#090e1a; color:var(--text); margin-bottom:10px; }
-                .app-list { max-height:340px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; }
-                .app-item { display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-bottom:1px solid rgba(35,50,77,.6); }
-                .app-item:last-child { border-bottom:none; }
-                .app-name { font-size:14px; font-weight:600; }
-                .app-pkg { font-size:11px; color:var(--muted); }
-                .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:#1e293b; border:1px solid var(--accent); padding:10px 16px; border-radius:999px; font-size:13px; display:none; }
+                :root {
+                  --bg: #faf6f5;
+                  --card: #ffffff;
+                  --card-soft: #f4ecec;
+                  --pill: #efe4e6;
+                  --pill-active: #e8d9dc;
+                  --border: #e7dcdc;
+                  --border-active: #2e2426;
+                  --ink: #1e1a1b;
+                  --muted: #726669;
+                  --accent: #5e444b;
+                  --accent-btn: #2d2225;
+                  --green: #229a53;
+                  --green-bg: #e7f6ed;
+                  --red: #d9383a;
+                  --shadow: 0 8px 24px rgba(45, 34, 37, 0.06);
+                }
+                * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+                body {
+                  margin: 0;
+                  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, sans-serif;
+                  background: var(--bg);
+                  color: var(--ink);
+                  padding: 18px 16px 104px;
+                }
+                .wrap { max-width: 560px; margin: 0 auto; }
+
+                /* Top Header (FlClash style) */
+                .top-bar {
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  margin-bottom: 18px;
+                  padding: 4px 2px;
+                }
+                .page-title {
+                  font-size: 28px;
+                  font-weight: 700;
+                  letter-spacing: -0.3px;
+                  margin: 0;
+                }
+                .header-actions {
+                  display: flex;
+                  align-items: center;
+                  gap: 8px;
+                }
+                .action-pill {
+                  display: inline-flex;
+                  align-items: center;
+                  background: var(--pill);
+                  border-radius: 999px;
+                  padding: 4px;
+                  gap: 4px;
+                }
+                .icon-btn {
+                  width: 38px;
+                  height: 38px;
+                  border: none;
+                  border-radius: 999px;
+                  background: transparent;
+                  color: var(--ink);
+                  display: inline-flex;
+                  align-items: center;
+                  justify-content: center;
+                  cursor: pointer;
+                }
+                .icon-btn:active { background: var(--pill-active); }
+                .icon-btn.solo { background: var(--pill); }
+
+                /* Subscription Profile Cards (FlClash style) */
+                .profile-list { display: flex; flex-direction: column; gap: 12px; }
+                .profile-card {
+                  background: var(--card);
+                  border: 1.5px solid var(--border);
+                  border-radius: 22px;
+                  padding: 15px 16px;
+                  display: flex;
+                  align-items: center;
+                  gap: 14px;
+                  cursor: pointer;
+                  transition: background 0.15s, border-color 0.15s;
+                }
+                .profile-card.active {
+                  background: var(--pill);
+                  border-color: var(--border-active);
+                }
+                .cloud-badge {
+                  width: 48px;
+                  height: 48px;
+                  border-radius: 15px;
+                  background: var(--card-soft);
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  flex-shrink: 0;
+                  color: #5b4c50;
+                }
+                .profile-card.active .cloud-badge { background: rgba(255,255,255,0.65); }
+                .profile-main { flex: 1; min-width: 0; }
+                .profile-row1 {
+                  display: flex;
+                  align-items: center;
+                  gap: 8px;
+                  margin-bottom: 5px;
+                  flex-wrap: wrap;
+                }
+                .profile-name {
+                  font-size: 17px;
+                  font-weight: 700;
+                  white-space: nowrap;
+                  overflow: hidden;
+                  text-overflow: ellipsis;
+                  max-width: 180px;
+                }
+                .expire-chip {
+                  font-size: 12px;
+                  font-weight: 600;
+                  color: var(--accent);
+                  background: rgba(94, 68, 75, 0.11);
+                  padding: 2px 9px;
+                  border-radius: 999px;
+                }
+                .profile-meta {
+                  font-size: 13px;
+                  color: var(--muted);
+                }
+                .progress-track {
+                  height: 4px;
+                  background: rgba(94, 68, 75, 0.12);
+                  border-radius: 999px;
+                  margin-top: 7px;
+                  overflow: hidden;
+                }
+                .progress-bar {
+                  height: 100%;
+                  background: var(--accent);
+                  border-radius: 999px;
+                }
+                .profile-right {
+                  display: flex;
+                  flex-direction: column;
+                  align-items: flex-end;
+                  gap: 8px;
+                  flex-shrink: 0;
+                }
+                .time-label { font-size: 12px; color: var(--muted); }
+                .mini-actions { display: flex; gap: 6px; }
+                .mini-btn {
+                  width: 30px;
+                  height: 30px;
+                  border: none;
+                  border-radius: 999px;
+                  background: rgba(94, 68, 75, 0.1);
+                  color: var(--ink);
+                  display: inline-flex;
+                  align-items: center;
+                  justify-content: center;
+                  cursor: pointer;
+                }
+                .mini-btn.danger { color: var(--red); background: rgba(217, 56, 58, 0.1); }
+
+                /* Empty state */
+                .empty-card {
+                  background: var(--card);
+                  border: 1.5px dashed var(--border);
+                  border-radius: 24px;
+                  padding: 32px 20px;
+                  text-align: center;
+                }
+                .empty-title { font-size: 18px; font-weight: 700; margin: 12px 0 6px; }
+                .empty-desc { font-size: 13px; color: var(--muted); line-height: 1.6; margin-bottom: 18px; }
+                .quick-cta-row { display: flex; gap: 10px; }
+
+                /* Generic Cards & Dashboard */
+                .card {
+                  background: var(--card);
+                  border: 1px solid var(--border);
+                  border-radius: 22px;
+                  padding: 16px;
+                  margin-bottom: 12px;
+                }
+                .card-title {
+                  font-size: 13px;
+                  font-weight: 600;
+                  color: var(--muted);
+                  margin-bottom: 10px;
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                }
+                .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+                .stat-big { font-size: 20px; font-weight: 700; color: var(--ink); margin-top: 2px; }
+                .stat-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+                .status-pill {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 6px;
+                  padding: 5px 12px;
+                  border-radius: 999px;
+                  font-size: 12px;
+                  font-weight: 600;
+                  background: var(--card-soft);
+                  color: var(--ink);
+                }
+                .status-pill.on { background: var(--green-bg); color: var(--green); }
+                .dot { width: 8px; height: 8px; border-radius: 999px; background: currentColor; }
+
+                /* Buttons & Inputs */
+                .btn {
+                  width: 100%;
+                  padding: 13px 16px;
+                  border: none;
+                  border-radius: 16px;
+                  background: var(--accent-btn);
+                  color: #ffffff;
+                  font-weight: 700;
+                  font-size: 15px;
+                  cursor: pointer;
+                }
+                .btn.soft { background: var(--pill); color: var(--ink); }
+                .btn:disabled { opacity: 0.55; }
+                .input, textarea {
+                  width: 100%;
+                  padding: 12px 14px;
+                  border-radius: 14px;
+                  border: 1.5px solid var(--border);
+                  background: var(--bg);
+                  color: var(--ink);
+                  font-size: 14px;
+                  outline: none;
+                }
+                .input:focus, textarea:focus { border-color: var(--border-active); background: #fff; }
+                textarea {
+                  min-height: 200px;
+                  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                  font-size: 12px;
+                  resize: vertical;
+                }
+                .field-label { font-size: 13px; font-weight: 600; color: var(--muted); margin: 12px 0 6px; display: block; }
+
+                /* Mode chips & App list */
+                .mode-list { display: flex; flex-direction: column; gap: 8px; }
+                .mode-item {
+                  padding: 12px 14px;
+                  border-radius: 15px;
+                  border: 1.5px solid transparent;
+                  background: var(--bg);
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  cursor: pointer;
+                  font-size: 14px;
+                  font-weight: 600;
+                }
+                .mode-item.selected {
+                  background: var(--pill);
+                  border-color: var(--border-active);
+                }
+                .mode-desc { font-size: 12px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+                .app-list {
+                  max-height: 360px;
+                  overflow-y: auto;
+                  border: 1px solid var(--border);
+                  border-radius: 16px;
+                  background: #fff;
+                  margin-top: 10px;
+                }
+                .app-item {
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  padding: 12px 14px;
+                  border-bottom: 1px solid #f2eaea;
+                  gap: 12px;
+                }
+                .app-item:last-child { border-bottom: none; }
+                .app-name { font-size: 14px; font-weight: 600; }
+                .app-pkg { font-size: 11px; color: var(--muted); word-break: break-all; }
+                .app-item input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent-btn); }
+
+                /* Floating Bottom Pill Nav (FlClash signature) */
+                .bottom-nav {
+                  position: fixed;
+                  left: 50%;
+                  bottom: max(16px, env(safe-area-inset-bottom));
+                  transform: translateX(-50%);
+                  background: rgba(255, 255, 255, 0.94);
+                  backdrop-filter: blur(16px);
+                  border: 1px solid var(--border);
+                  border-radius: 999px;
+                  padding: 6px;
+                  display: flex;
+                  gap: 4px;
+                  box-shadow: 0 10px 30px rgba(30, 26, 27, 0.12);
+                  z-index: 30;
+                }
+                .nav-item {
+                  border: none;
+                  background: transparent;
+                  color: var(--muted);
+                  border-radius: 999px;
+                  padding: 8px 20px;
+                  display: flex;
+                  flex-direction: column;
+                  align-items: center;
+                  gap: 2px;
+                  font-size: 11px;
+                  font-weight: 600;
+                  cursor: pointer;
+                  min-width: 78px;
+                }
+                .nav-item.active {
+                  background: var(--pill);
+                  color: var(--ink);
+                }
+
+                /* Bottom Sheet Modal */
+                .sheet-mask {
+                  position: fixed;
+                  inset: 0;
+                  background: rgba(30, 26, 27, 0.36);
+                  display: none;
+                  align-items: flex-end;
+                  justify-content: center;
+                  z-index: 50;
+                }
+                .sheet-mask.open { display: flex; }
+                .sheet {
+                  width: 100%;
+                  max-width: 560px;
+                  background: var(--bg);
+                  border-radius: 26px 26px 0 0;
+                  padding: 20px 18px max(24px, env(safe-area-inset-bottom));
+                  max-height: 88vh;
+                  overflow-y: auto;
+                }
+                .sheet-handle {
+                  width: 40px;
+                  height: 4px;
+                  border-radius: 999px;
+                  background: #d8cccc;
+                  margin: 0 auto 16px;
+                }
+                .sheet-title { font-size: 19px; font-weight: 700; margin: 0 0 14px; }
+                .method-list { display: flex; flex-direction: column; gap: 10px; }
+                .method-btn {
+                  width: 100%;
+                  background: var(--card);
+                  border: 1px solid var(--border);
+                  border-radius: 18px;
+                  padding: 14px 16px;
+                  display: flex;
+                  align-items: center;
+                  gap: 14px;
+                  text-align: left;
+                  cursor: pointer;
+                  color: var(--ink);
+                }
+                .method-btn:active { background: var(--pill); }
+                .method-icon {
+                  width: 42px;
+                  height: 42px;
+                  border-radius: 13px;
+                  background: var(--pill);
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  flex-shrink: 0;
+                }
+                .method-name { font-size: 15px; font-weight: 700; }
+                .method-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+                .toast {
+                  position: fixed;
+                  left: 50%;
+                  top: 20px;
+                  transform: translateX(-50%);
+                  background: var(--accent-btn);
+                  color: #fff;
+                  padding: 10px 18px;
+                  border-radius: 999px;
+                  font-size: 13px;
+                  font-weight: 600;
+                  display: none;
+                  z-index: 80;
+                  max-width: 90vw;
+                  text-align: center;
+                  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+                }
               </style>
             </head>
             <body>
               <div class="wrap">
-                <h1>TVProxy 手机配置端</h1>
-                <div class="sub" id="statusBar">正在连接电视端...</div>
-                <div class="tabs">
-                  <button class="tab active" onclick="switchTab('config', this)">__CORE_NAME__ 配置</button>
-                  <button class="tab" onclick="switchTab('split', this)">应用分流名单</button>
-                </div>
-
-                <div class="card" id="panel-config">
-                  <div class="sub">粘贴或上传 __CORE_NAME__ (__CONFIG_FORMAT_UPPER__) 配置（系统将自动保留 127.0.0.1:9090 Clash API）</div>
-                  <input type="file" accept="__CONFIG_ACCEPT__" onchange="loadFile(event)" style="margin-bottom:10px;color:#94a3b8" />
-                  <textarea id="configEditor" placeholder="加载中..."></textarea>
-                  <button class="btn" onclick="saveConfig()">保存配置并同步至 TV</button>
-                </div>
-
-                <div class="card" id="panel-split" style="display:none">
-                  <div class="sub">选择 Android VpnService 应用级分流策略：</div>
-                  <div class="row">
-                    <div class="chip" data-mode="GLOBAL" onclick="setMode('GLOBAL')">全局代理</div>
-                    <div class="chip" data-mode="WHITELIST" onclick="setMode('WHITELIST')">白名单（仅所选代理）</div>
-                    <div class="chip" data-mode="BLACKLIST" onclick="setMode('BLACKLIST')">黑名单（绕过所选）</div>
+                <!-- TAB 1: 配置（订阅列表，对标 FlClash 配置页） -->
+                <section id="tab-profiles">
+                  <div class="top-bar">
+                    <h1 class="page-title">配置</h1>
+                    <div class="header-actions">
+                      <div class="action-pill">
+                        <button class="icon-btn" title="添加订阅" onclick="openAddSheet()">
+                          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
+                        </button>
+                        <button class="icon-btn" title="更新全部订阅" onclick="refreshAllProfiles()">
+                          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                  <input class="search" id="appSearch" placeholder="搜索电视非系统应用名或包名..." oninput="renderApps()" />
-                  <div class="app-list" id="appList">正在读取 TV 已安装非系统应用...</div>
-                  <button class="btn" onclick="saveSplitTunnel()">保存分流名单并下发至 TV</button>
+
+                  <div id="profileList" class="profile-list"></div>
+                </section>
+
+                <!-- TAB 2: 仪表盘 -->
+                <section id="tab-dashboard" style="display:none">
+                  <div class="top-bar">
+                    <h1 class="page-title">仪表盘</h1>
+                    <span class="status-pill" id="dashVpnPill"><span class="dot"></span><span id="dashVpnText">连接中...</span></span>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title">
+                      <span>当前运行内核</span>
+                      <span id="dashCoreName">__CORE_NAME__</span>
+                    </div>
+                    <div class="stat-big" id="dashStatusMsg">正在同步电视端状态...</div>
+                    <div class="stat-sub">电视端通过局域网 8080 端口实时同步配置与分流</div>
+                  </div>
+
+                  <div class="grid-2">
+                    <div class="card" style="margin-bottom:0">
+                      <div class="card-title"><span>当前配置</span></div>
+                      <div class="stat-big" id="dashProfileName" style="font-size:17px">--</div>
+                      <div class="stat-sub" id="dashNodeCount">0 个节点</div>
+                    </div>
+                    <div class="card" style="margin-bottom:0">
+                      <div class="card-title"><span>应用分流</span></div>
+                      <div class="stat-big" id="dashSplitMode" style="font-size:17px">全局代理</div>
+                      <div class="stat-sub" id="dashSplitApps">0 个已选应用</div>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title"><span>快捷导入</span></div>
+                    <div class="quick-cta-row">
+                      <button class="btn" onclick="openUrlImportModal()">URL 导入订阅</button>
+                      <button class="btn soft" onclick="triggerQrPick()">识别二维码</button>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- TAB 3: 分流 -->
+                <section id="tab-split" style="display:none">
+                  <div class="top-bar">
+                    <h1 class="page-title">访问控制</h1>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title"><span>分流模式</span></div>
+                    <div class="mode-list">
+                      <div class="mode-item" data-mode="GLOBAL" onclick="setMode('GLOBAL')">
+                        <div>
+                          <div>全局代理</div>
+                          <div class="mode-desc">除 TVProxy 自身外，所有电视应用统一走代理</div>
+                        </div>
+                        <span class="mode-check"></span>
+                      </div>
+                      <div class="mode-item" data-mode="WHITELIST" onclick="setMode('WHITELIST')">
+                        <div>
+                          <div>白名单模式</div>
+                          <div class="mode-desc">仅下方勾选的应用走代理，其余直连</div>
+                        </div>
+                        <span class="mode-check"></span>
+                      </div>
+                      <div class="mode-item" data-mode="BLACKLIST" onclick="setMode('BLACKLIST')">
+                        <div>
+                          <div>黑名单模式</div>
+                          <div class="mode-desc">下方勾选的应用绕过代理直连，其余走代理</div>
+                        </div>
+                        <span class="mode-check"></span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title">
+                      <span>电视非系统应用</span>
+                      <span id="selectedAppCount">已选 0 个</span>
+                    </div>
+                    <input class="input" id="appSearch" placeholder="搜索应用名称或包名..." oninput="renderApps()" />
+                    <div class="app-list" id="appList">正在读取 TV 应用列表...</div>
+                    <button class="btn" style="margin-top:12px" onclick="saveSplitTunnel()">保存并应用到电视</button>
+                  </div>
+                </section>
+              </div>
+
+              <!-- 底部悬浮胶囊导航栏（复刻 FlClash） -->
+              <nav class="bottom-nav">
+                <button class="nav-item active" data-tab="profiles" onclick="switchNav('profiles', this)">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  <span>配置</span>
+                </button>
+                <button class="nav-item" data-tab="dashboard" onclick="switchNav('dashboard', this)">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                  <span>仪表盘</span>
+                </button>
+                <button class="nav-item" data-tab="split" onclick="switchNav('split', this)">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>
+                  <span>分流</span>
+                </button>
+              </nav>
+
+              <!-- 隐藏的文件选择器：二维码图片 & 本地配置文件 -->
+              <input id="qrImageInput" type="file" accept="image/*" style="display:none" onchange="handleQrImageSelected(event)" />
+              <input id="localFileInput" type="file" accept=".json,.yaml,.yml,.txt" style="display:none" onchange="handleLocalFileSelected(event)" />
+
+              <!-- 底部弹窗：添加订阅方式选择 -->
+              <div class="sheet-mask" id="addSheet" onclick="if(event.target===this) closeSheets()">
+                <div class="sheet">
+                  <div class="sheet-handle"></div>
+                  <h2 class="sheet-title">添加订阅配置</h2>
+                  <div class="method-list">
+                    <button class="method-btn" onclick="openUrlImportModal()">
+                      <div class="method-icon">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                      </div>
+                      <div>
+                        <div class="method-name">URL 订阅导入</div>
+                        <div class="method-desc">粘贴机场订阅链接，自动兼容 Clash / Sing-box / 节点链接</div>
+                      </div>
+                    </button>
+
+                    <button class="method-btn" onclick="triggerQrPick()">
+                      <div class="method-icon">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v6h-6"/></svg>
+                      </div>
+                      <div>
+                        <div class="method-name">二维码扫描 / 识别导入</div>
+                        <div class="method-desc">直接拍照或从相册选择订阅二维码截图，自动识别并导入</div>
+                      </div>
+                    </button>
+
+                    <button class="method-btn" onclick="triggerLocalFilePick()">
+                      <div class="method-icon">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                      </div>
+                      <div>
+                        <div class="method-name">导入本地配置文件</div>
+                        <div class="method-desc">选择手机里的 .yaml / .json / .txt 订阅文件</div>
+                      </div>
+                    </button>
+
+                    <button class="method-btn" onclick="openManualEditModal()">
+                      <div class="method-icon">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                      </div>
+                      <div>
+                        <div class="method-name">高级：手动粘贴 / 编辑配置</div>
+                        <div class="method-desc">查看或直接编辑当前 __CORE_NAME__ 配置原文</div>
+                      </div>
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              <!-- 底部弹窗：URL 订阅导入表单 -->
+              <div class="sheet-mask" id="urlSheet" onclick="if(event.target===this) closeSheets()">
+                <div class="sheet">
+                  <div class="sheet-handle"></div>
+                  <h2 class="sheet-title">URL 订阅导入</h2>
+                  <label class="field-label">订阅链接（支持 Clash / FlClash / Sing-box 订阅 URL 或节点链接）</label>
+                  <input class="input" id="subUrlInput" type="url" placeholder="https://..." />
+                  <label class="field-label">配置名称（可选，留空自动识别）</label>
+                  <input class="input" id="subNameInput" placeholder="例如：主力机场" />
+                  <div style="display:flex;gap:10px;margin-top:16px">
+                    <button class="btn soft" style="flex:0 0 110px" onclick="closeSheets()">取消</button>
+                    <button class="btn" id="importUrlBtn" onclick="submitUrlImport()">拉取并同步至 TV</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 底部弹窗：高级手动编辑 -->
+              <div class="sheet-mask" id="manualSheet" onclick="if(event.target===this) closeSheets()">
+                <div class="sheet">
+                  <div class="sheet-handle"></div>
+                  <h2 class="sheet-title">高级：编辑当前配置</h2>
+                  <div style="font-size:12px;color:var(--muted);margin-bottom:8px">支持粘贴 Sing-box JSON、Clash YAML 或节点分享链接，系统将自动保留 127.0.0.1:9090 控制面板。</div>
+                  <textarea id="configEditor" placeholder="加载中..."></textarea>
+                  <div style="display:flex;gap:10px;margin-top:12px">
+                    <button class="btn soft" style="flex:0 0 100px" onclick="closeSheets()">关闭</button>
+                    <button class="btn" onclick="saveManualConfig()">保存并同步至 TV</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="toast" id="toast"></div>
 
               <script>
                 let currentMode = 'GLOBAL';
                 let selectedPkgs = new Set();
                 let allApps = [];
+                let profilesData = { activeProfileId: null, profiles: [] };
 
                 function showToast(msg) {
                   const el = document.getElementById('toast');
                   el.textContent = msg;
                   el.style.display = 'block';
                   clearTimeout(window._t);
-                  window._t = setTimeout(() => el.style.display = 'none', 2800);
+                  window._t = setTimeout(() => el.style.display = 'none', 3200);
                 }
 
-                function switchTab(name, btn) {
-                  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-                  btn.classList.add('active');
-                  document.getElementById('panel-config').style.display = name === 'config' ? 'block' : 'none';
-                  document.getElementById('panel-split').style.display = name === 'split' ? 'block' : 'none';
+                function escapeHtml(s) {
+                  return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
                 }
 
-                function loadFile(e) {
+                function formatBytes(b) {
+                  if (!b || b <= 0) return '0 B';
+                  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+                  let v = b, i = 0;
+                  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+                  return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + units[i];
+                }
+
+                function formatExpireDate(epochSec) {
+                  if (!epochSec || epochSec <= 0) return '';
+                  const d = new Date(epochSec * 1000);
+                  const y = d.getFullYear();
+                  const m = String(d.getMonth() + 1).padStart(2, '0');
+                  const day = String(d.getDate()).padStart(2, '0');
+                  return y + '-' + m + '-' + day;
+                }
+
+                function formatRelativeTime(ms) {
+                  if (!ms || ms <= 0) return '刚刚';
+                  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+                  if (diffSec < 60) return '刚刚';
+                  if (diffSec < 3600) return Math.floor(diffSec / 60) + ' 分钟前';
+                  if (diffSec < 86400) return Math.floor(diffSec / 3600) + ' 小时前';
+                  return Math.floor(diffSec / 86400) + ' 天前';
+                }
+
+                function switchNav(tab, btn) {
+                  document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+                  if (btn) btn.classList.add('active');
+                  ['profiles', 'dashboard', 'split'].forEach(t => {
+                    document.getElementById('tab-' + t).style.display = t === tab ? 'block' : 'none';
+                  });
+                }
+
+                function closeSheets() {
+                  ['addSheet', 'urlSheet', 'manualSheet'].forEach(id => {
+                    document.getElementById(id).classList.remove('open');
+                  });
+                }
+
+                function openAddSheet() {
+                  closeSheets();
+                  document.getElementById('addSheet').classList.add('open');
+                }
+
+                function openUrlImportModal(prefillUrl) {
+                  closeSheets();
+                  if (prefillUrl) document.getElementById('subUrlInput').value = prefillUrl;
+                  document.getElementById('urlSheet').classList.add('open');
+                  setTimeout(() => document.getElementById('subUrlInput').focus(), 80);
+                }
+
+                async function openManualEditModal() {
+                  closeSheets();
+                  document.getElementById('manualSheet').classList.add('open');
+                  const cfg = await (await fetch('/api/config')).json();
+                  document.getElementById('configEditor').value = cfg.config || '';
+                }
+
+                function triggerQrPick() {
+                  closeSheets();
+                  const inp = document.getElementById('qrImageInput');
+                  inp.value = '';
+                  inp.click();
+                }
+
+                function triggerLocalFilePick() {
+                  closeSheets();
+                  const inp = document.getElementById('localFileInput');
+                  inp.value = '';
+                  inp.click();
+                }
+
+                function renderProfiles() {
+                  const box = document.getElementById('profileList');
+                  const list = profilesData.profiles || [];
+                  const activeId = profilesData.activeProfileId;
+
+                  if (!list.length) {
+                    box.innerHTML =
+                      '<div class="empty-card">' +
+                        '<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#726669" stroke-width="1.6"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>' +
+                        '<div class="empty-title">还没有订阅配置</div>' +
+                        '<div class="empty-desc">直接粘贴你的 FlClash / Clash / Sing-box 订阅链接，或选择二维码截图识别导入，自动同步到电视。</div>' +
+                        '<div class="quick-cta-row">' +
+                          '<button class="btn" onclick="openUrlImportModal()">URL 订阅导入</button>' +
+                          '<button class="btn soft" onclick="triggerQrPick()">二维码识别</button>' +
+                        '</div>' +
+                      '</div>';
+                    return;
+                  }
+
+                  box.innerHTML = list.map(p => {
+                    const isActive = p.id === activeId;
+                    const expire = formatExpireDate(p.expireEpochSec);
+                    const hasTraffic = p.totalBytes > 0;
+                    const metaText = hasTraffic
+                      ? (formatBytes(p.usedBytes) + ' / ' + formatBytes(p.totalBytes) + (p.nodeCount ? ' · ' + p.nodeCount + ' 节点' : ''))
+                      : (p.nodeCount ? ('已解析 ' + p.nodeCount + ' 个节点') : '本地配置文件');
+                    const pct = hasTraffic ? Math.min(100, Math.round((p.usedBytes / p.totalBytes) * 100)) : 0;
+
+                    return '<div class="profile-card ' + (isActive ? 'active' : '') + '" onclick="selectProfile(\'' + p.id + '\')">' +
+                      '<div class="cloud-badge">' +
+                        '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>' +
+                      '</div>' +
+                      '<div class="profile-main">' +
+                        '<div class="profile-row1">' +
+                          '<span class="profile-name">' + escapeHtml(p.name) + '</span>' +
+                          (expire ? '<span class="expire-chip">' + expire + '</span>' : '') +
+                        '</div>' +
+                        '<div class="profile-meta">' + escapeHtml(metaText) + '</div>' +
+                        (hasTraffic ? '<div class="progress-track"><div class="progress-bar" style="width:' + pct + '%"></div></div>' : '') +
+                      '</div>' +
+                      '<div class="profile-right">' +
+                        '<span class="time-label">' + formatRelativeTime(p.updatedAtMs) + '</span>' +
+                        '<div class="mini-actions">' +
+                          (p.url ? '<button class="mini-btn" title="更新订阅" onclick="event.stopPropagation();refreshOneProfile(\'' + p.id + '\')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>' : '') +
+                          '<button class="mini-btn danger" title="删除" onclick="event.stopPropagation();deleteProfile(\'' + p.id + '\',\'' + escapeHtml(p.name) + '\')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg></button>' +
+                        '</div>' +
+                      '</div>' +
+                    '</div>';
+                  }).join('');
+                }
+
+                async function loadProfiles() {
+                  const r = await fetch('/api/profiles');
+                  profilesData = await r.json();
+                  renderProfiles();
+                }
+
+                async function loadStatus() {
+                  const s = await (await fetch('/api/status')).json();
+                  const isRunning = s.vpnState === 'RUNNING';
+                  const pill = document.getElementById('dashVpnPill');
+                  pill.classList.toggle('on', isRunning);
+                  document.getElementById('dashVpnText').textContent = isRunning ? '运行中' : '未启动';
+                  document.getElementById('dashCoreName').textContent = s.coreName || '__CORE_NAME__';
+                  document.getElementById('dashStatusMsg').textContent = s.vpnMessage || '代理未启动';
+                  document.getElementById('dashProfileName').textContent = s.activeProfileName || '默认配置';
+                  document.getElementById('dashNodeCount').textContent = (s.activeProfileNodeCount || 0) + ' 个节点';
+                  const modeMap = { GLOBAL: '全局代理', WHITELIST: '白名单', BLACKLIST: '黑名单' };
+                  document.getElementById('dashSplitMode').textContent = modeMap[s.splitMode] || s.splitMode;
+                  document.getElementById('dashSplitApps').textContent = (s.splitPackageCount || 0) + ' 个已选应用';
+                }
+
+                async function submitUrlImport() {
+                  const url = document.getElementById('subUrlInput').value.trim();
+                  const name = document.getElementById('subNameInput').value.trim();
+                  if (!url) { showToast('请先粘贴订阅链接'); return; }
+                  const btn = document.getElementById('importUrlBtn');
+                  btn.disabled = true;
+                  btn.textContent = '正在拉取并解析...';
+                  try {
+                    const res = await fetch('/api/profiles/import-url', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ url, name })
+                    });
+                    const data = await res.json();
+                    showToast(data.message || data.error || '导入完成');
+                    if (data.ok) {
+                      document.getElementById('subUrlInput').value = '';
+                      document.getElementById('subNameInput').value = '';
+                      closeSheets();
+                      await Promise.all([loadProfiles(), loadStatus()]);
+                    }
+                  } catch (e) {
+                    showToast('导入失败：' + e.message);
+                  } finally {
+                    btn.disabled = false;
+                    btn.textContent = '拉取并同步至 TV';
+                  }
+                }
+
+                async function handleQrImageSelected(e) {
                   const file = e.target.files[0];
                   if (!file) return;
-                  const reader = new FileReader();
-                  reader.onload = () => { document.getElementById('configEditor').value = reader.result; };
-                  reader.readAsText(file);
+                  showToast('正在识别二维码...');
+                  try {
+                    // 1. 优先尝试手机浏览器原生 BarcodeDetector
+                    let decodedText = '';
+                    if ('BarcodeDetector' in window) {
+                      try {
+                        const bitmap = await createImageBitmap(file);
+                        const detector = new BarcodeDetector({ formats: ['qr_code'] });
+                        const codes = await detector.detect(bitmap);
+                        if (codes && codes.length && codes[0].rawValue) {
+                          decodedText = codes[0].rawValue.trim();
+                        }
+                      } catch (_) {}
+                    }
+                    // 2. 回退到电视端内置 ZXing 解码（零外部依赖，兼容全部浏览器）
+                    if (!decodedText) {
+                      const dataUrl = await compressImageToDataUrl(file, 1200);
+                      const res = await fetch('/api/qr/decode', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ imageBase64: dataUrl })
+                      });
+                      const data = await res.json();
+                      if (!data.ok) {
+                        showToast(data.error || '未识别到二维码');
+                        return;
+                      }
+                      decodedText = data.text || '';
+                    }
+
+                    if (!decodedText) {
+                      showToast('未识别到有效二维码内容');
+                      return;
+                    }
+                    showToast('已识别二维码，请确认导入');
+                    openUrlImportModal(decodedText);
+                  } catch (err) {
+                    showToast('二维码识别失败：' + err.message);
+                  }
+                }
+
+                function compressImageToDataUrl(file, maxEdge) {
+                  return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onerror = () => reject(new Error('读取图片失败'));
+                    reader.onload = () => {
+                      const img = new Image();
+                      img.onerror = () => resolve(reader.result);
+                      img.onload = () => {
+                        let w = img.width, h = img.height;
+                        if (w > maxEdge || h > maxEdge) {
+                          const ratio = Math.min(maxEdge / w, maxEdge / h);
+                          w = Math.round(w * ratio);
+                          h = Math.round(h * ratio);
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+                        resolve(canvas.toDataURL('image/jpeg', 0.9));
+                      };
+                      img.src = reader.result;
+                    };
+                    reader.readAsDataURL(file);
+                  });
+                }
+
+                async function handleLocalFileSelected(e) {
+                  const file = e.target.files[0];
+                  if (!file) return;
+                  const text = await file.text();
+                  const name = file.name.replace(/\.(json|yaml|yml|txt)$/i, '');
+                  showToast('正在解析本地配置...');
+                  const res = await fetch('/api/profiles/import-content', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ content: text, name })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '导入完成');
+                  if (data.ok) await Promise.all([loadProfiles(), loadStatus()]);
+                }
+
+                async function selectProfile(id) {
+                  const res = await fetch('/api/profiles/select', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已切换');
+                  await Promise.all([loadProfiles(), loadStatus()]);
+                }
+
+                async function refreshOneProfile(id) {
+                  showToast('正在更新订阅...');
+                  const res = await fetch('/api/profiles/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '更新完成');
+                  await Promise.all([loadProfiles(), loadStatus()]);
+                }
+
+                async function refreshAllProfiles() {
+                  showToast('正在更新全部订阅...');
+                  const res = await fetch('/api/profiles/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ all: true })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '全部更新完成');
+                  await Promise.all([loadProfiles(), loadStatus()]);
+                }
+
+                async function deleteProfile(id, name) {
+                  if (!confirm('确认删除订阅「' + name + '」？')) return;
+                  const res = await fetch('/api/profiles/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已删除');
+                  await Promise.all([loadProfiles(), loadStatus()]);
+                }
+
+                async function saveManualConfig() {
+                  const raw = document.getElementById('configEditor').value;
+                  if (!raw.trim()) { showToast('配置内容不能为空'); return; }
+                  const res = await fetch('/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ config: raw })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已保存');
+                  if (data.ok) {
+                    closeSheets();
+                    await Promise.all([loadProfiles(), loadStatus()]);
+                  }
                 }
 
                 function setMode(mode) {
                   currentMode = mode;
-                  document.querySelectorAll('.chip').forEach(c => {
-                    c.classList.toggle('selected', c.dataset.mode === mode);
+                  document.querySelectorAll('.mode-item').forEach(el => {
+                    const active = el.dataset.mode === mode;
+                    el.classList.toggle('selected', active);
+                    el.querySelector('.mode-check').textContent = active ? '✓' : '';
                   });
                 }
 
                 function renderApps() {
                   const kw = document.getElementById('appSearch').value.trim().toLowerCase();
+                  document.getElementById('selectedAppCount').textContent = '已选 ' + selectedPkgs.size + ' 个';
                   const list = document.getElementById('appList');
                   const filtered = allApps.filter(a =>
                     a.label.toLowerCase().includes(kw) || a.packageName.toLowerCase().includes(kw)
                   );
                   if (!filtered.length) {
-                    list.innerHTML = '<div style="padding:14px;color:#94a3b8;text-align:center">暂无匹配的非系统应用</div>';
+                    list.innerHTML = '<div style="padding:18px;color:#726669;text-align:center;font-size:13px">暂无匹配的非系统应用</div>';
                     return;
                   }
                   list.innerHTML = filtered.map(a => {
@@ -342,36 +1444,13 @@ class LanConfigServer(
 
                 function togglePkg(pkg, checked) {
                   if (checked) selectedPkgs.add(pkg); else selectedPkgs.delete(pkg);
-                }
-
-                function escapeHtml(s) {
-                  return s.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-                }
-
-                const CONFIG_FORMAT = '__CONFIG_FORMAT__';
-
-                async function saveConfig() {
-                  const raw = document.getElementById('configEditor').value;
-                  if (CONFIG_FORMAT === 'json') {
-                    try { JSON.parse(raw); } catch (e) { showToast('JSON 格式错误: ' + e.message); return; }
-                  } else if (!raw.trim()) {
-                    showToast('配置内容不能为空');
-                    return;
-                  }
-                  const res = await fetch('/api/config', {
-                    method:'POST',
-                    headers:{'Content-Type':'application/json'},
-                    body: JSON.stringify({ config: raw })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '完成');
-                  loadStatus();
+                  document.getElementById('selectedAppCount').textContent = '已选 ' + selectedPkgs.size + ' 个';
                 }
 
                 async function saveSplitTunnel() {
                   const res = await fetch('/api/split-tunnel', {
-                    method:'POST',
-                    headers:{'Content-Type':'application/json'},
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ mode: currentMode, packages: Array.from(selectedPkgs) })
                   });
                   const data = await res.json();
@@ -379,17 +1458,8 @@ class LanConfigServer(
                   loadStatus();
                 }
 
-                async function loadStatus() {
-                  const r = await fetch('/api/status');
-                  const s = await r.json();
-                  document.getElementById('statusBar').textContent =
-                    '内核: ' + (s.coreName || '__CORE_NAME__') + ' · VPN: ' + s.vpnState + ' (' + s.vpnMessage + ') · 分流: ' + s.splitMode + ' (' + s.splitPackageCount + '个应用)';
-                }
-
                 async function bootstrap() {
-                  await loadStatus();
-                  const cfg = await (await fetch('/api/config')).json();
-                  document.getElementById('configEditor').value = cfg.config || '';
+                  await Promise.all([loadProfiles(), loadStatus()]);
                   const appsResp = await (await fetch('/api/apps')).json();
                   allApps = appsResp.apps || [];
                   selectedPkgs = new Set(appsResp.selectedPackages || []);
@@ -397,7 +1467,7 @@ class LanConfigServer(
                   renderApps();
                 }
 
-                bootstrap().catch(err => showToast('加载失败: ' + err));
+                bootstrap().catch(err => showToast('加载失败：' + err.message));
               </script>
             </body>
             </html>
