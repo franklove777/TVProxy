@@ -79,6 +79,7 @@ interface KernelApiClient {
     suspend fun isControllerReachable(): Boolean
     suspend fun fetchProxyGroupSnapshot(): Result<ProxyGroupSnapshot>
     suspend fun selectProxyNode(groupName: String, nodeName: String): Result<Unit>
+    suspend fun setOutboundMode(mode: String): Result<Unit>
     suspend fun testProxyDelay(
         nodeName: String,
         testUrl: String = ClashApiClient.DEFAULT_DELAY_TEST_URL,

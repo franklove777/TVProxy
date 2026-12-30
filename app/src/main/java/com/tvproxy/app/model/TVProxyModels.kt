@@ -12,6 +12,34 @@ enum class VpnState {
 }
 
 /**
+ * 出站路由模式（对齐 FlClash / Clash API 的规则 / 全局 / 直连三模式）
+ */
+enum class OutboundMode(
+    val apiValue: String,
+    val label: String,
+    val shortLabel: String,
+    val summary: String
+) {
+    RULE("rule", "规则模式", "规则", "国内与局域网直连 · 海外走代理"),
+    GLOBAL("global", "全局模式", "全局", "除局域网外全部走代理"),
+    DIRECT("direct", "直连模式", "直连", "全部流量直连不走代理");
+
+    fun next(): OutboundMode = when (this) {
+        RULE -> GLOBAL
+        GLOBAL -> DIRECT
+        DIRECT -> RULE
+    }
+
+    companion object {
+        fun fromValue(raw: String?): OutboundMode {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.apiValue == normalized || it.name.equals(normalized, ignoreCase = true) }
+                ?: RULE
+        }
+    }
+}
+
+/**
  * 分应用分流模式（对应 Android VpnService.Builder 的白名单 / 黑名单能力）
  */
 enum class SplitTunnelMode(val label: String) {
@@ -94,6 +122,7 @@ data class TVProxyUiState(
     val activeProfileName: String = "默认配置",
     val profiles: List<SubscriptionProfile> = emptyList(),
     val activeProfileId: String? = null,
+    val outboundMode: OutboundMode = OutboundMode.RULE,
     val nodes: List<ProxyNode> = emptyList(),
     val traffic: TrafficStats = TrafficStats(),
     val connections: ConnectionSummary = ConnectionSummary(),

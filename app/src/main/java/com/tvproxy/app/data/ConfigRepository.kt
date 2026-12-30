@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.tvproxy.app.core.CoreKernelProvider
 import com.tvproxy.app.core.KernelConfigAdapter
+import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
 import com.tvproxy.app.model.SubscriptionProfile
@@ -29,8 +30,14 @@ class ConfigRepository(
     private val profilesDir: File =
         File(appContext.filesDir, "profiles_${configAdapter.configFormat}").apply { mkdirs() }
 
+    @Volatile
+    private var cachedClashApiSecret: String? = null
+
     private val _splitTunnelConfig = MutableStateFlow(loadSplitTunnelConfig())
     val splitTunnelConfig: StateFlow<SplitTunnelConfig> = _splitTunnelConfig.asStateFlow()
+
+    private val _outboundMode = MutableStateFlow(loadOutboundMode())
+    val outboundMode: StateFlow<OutboundMode> = _outboundMode.asStateFlow()
 
     private val _configUpdatedAt = MutableStateFlow(prefs.getLong(KEY_UPDATED_AT, 0L))
     val configUpdatedAt: StateFlow<Long> = _configUpdatedAt.asStateFlow()
@@ -56,11 +63,16 @@ class ConfigRepository(
     }
 
     /**
-     * 获取当前可直接交给内核启动的有效配置（自动确保开启 127.0.0.1:9090 Clash API）。
+     * 获取当前可直接交给内核启动的有效配置（自动确保开启 127.0.0.1:9090 Clash API 与当前出站模式）。
      */
     fun getEffectiveConfig(): String {
         val raw = getRawConfig()
-        return configAdapter.normalizeAndValidate(raw)
+        val normalized = configAdapter.normalizeAndValidate(raw)
+        return SubscriptionConverter.applyOutboundMode(
+            configContent = normalized,
+            targetFormat = configAdapter.configFormat,
+            mode = _outboundMode.value
+        )
     }
 
     fun getRawConfig(): String {
@@ -80,9 +92,41 @@ class ConfigRepository(
      * 读取配置中 Clash API 的 secret（如有），供本地 REST / WebSocket 客户端鉴权使用。
      */
     fun getClashApiSecret(): String {
-        return runCatching {
+        cachedClashApiSecret?.let { return it }
+        val secret = runCatching {
             configAdapter.extractClashApiSecret(getEffectiveConfig())
         }.getOrDefault("")
+        cachedClashApiSecret = secret
+        return secret
+    }
+
+    /**
+     * 从本地保存的当前配置中提取节点预览列表，使手机导入或切换订阅后无需开启 VPN 即可立即在 TV 上看到全部节点。
+     */
+    fun getLocalNodesPreview(): LocalNodesPreview {
+        return runCatching {
+            SubscriptionConverter.extractPreviewNodes(getRawConfig(), configAdapter.configFormat)
+        }.getOrDefault(LocalNodesPreview())
+    }
+
+    /**
+     * 更新当前激活配置的默认节点（用于未开启 VPN 时在 TV 上提前选择节点）。
+     */
+    fun updatePreferredNode(groupName: String, nodeName: String) {
+        val currentRaw = getRawConfig()
+        val updated = SubscriptionConverter.updateDefaultSelectedNode(
+            configContent = currentRaw,
+            targetFormat = configAdapter.configFormat,
+            groupName = groupName,
+            nodeName = nodeName
+        ) ?: return
+
+        val activeId = _activeProfileId.value
+        if (!activeId.isNullOrBlank()) {
+            runCatching { writeProfileFile(profileFile(activeId), updated) }
+        }
+        prefs.edit().putString(configAdapter.storageKey, updated).apply()
+        cachedClashApiSecret = null
     }
 
     /**
@@ -96,14 +140,14 @@ class ConfigRepository(
 
             val active = getActiveProfile()
             if (active != null) {
-                profileFile(active.id).writeText(normalized, Charsets.UTF_8)
+                writeProfileFile(profileFile(active.id), normalized)
                 val updated = _profiles.value.map {
                     if (it.id == active.id) it.copy(updatedAtMs = now, nodeCount = converted.nodeCount) else it
                 }
                 persistProfiles(updated, active.id)
             } else {
                 val id = UUID.randomUUID().toString()
-                profileFile(id).writeText(normalized, Charsets.UTF_8)
+                writeProfileFile(profileFile(id), normalized)
                 val created = SubscriptionProfile(
                     id = id,
                     name = "手动配置",
@@ -117,6 +161,7 @@ class ConfigRepository(
                 .putString(configAdapter.storageKey, normalized)
                 .putLong(KEY_UPDATED_AT, now)
                 .apply()
+            cachedClashApiSecret = null
             _configUpdatedAt.value = now
             normalized
         }
@@ -143,7 +188,7 @@ class ConfigRepository(
                 ?: fetched.suggestedName
                 ?: "云端订阅"
 
-            profileFile(id).writeText(normalized, Charsets.UTF_8)
+            writeProfileFile(profileFile(id), normalized)
             val profile = SubscriptionProfile(
                 id = id,
                 name = finalName,
@@ -174,7 +219,7 @@ class ConfigRepository(
             val id = UUID.randomUUID().toString()
             val finalName = customName?.trim()?.takeIf { it.isNotEmpty() } ?: "本地导入配置"
 
-            profileFile(id).writeText(normalized, Charsets.UTF_8)
+            writeProfileFile(profileFile(id), normalized)
             val profile = SubscriptionProfile(
                 id = id,
                 name = finalName,
@@ -201,6 +246,7 @@ class ConfigRepository(
             val now = System.currentTimeMillis()
             persistProfiles(_profiles.value, target.id)
             syncLegacyActiveConfig(normalized, now)
+            cachedClashApiSecret = null
             target
         }
     }
@@ -225,7 +271,7 @@ class ConfigRepository(
             val normalized = configAdapter.normalizeAndValidate(converted.configContent)
             val now = System.currentTimeMillis()
 
-            profileFile(target.id).writeText(normalized, Charsets.UTF_8)
+            writeProfileFile(profileFile(target.id), normalized)
             val updatedProfile = target.copy(
                 usedBytes = if (fetched.totalBytes > 0) fetched.usedBytes else target.usedBytes,
                 totalBytes = if (fetched.totalBytes > 0) fetched.totalBytes else target.totalBytes,
@@ -238,6 +284,7 @@ class ConfigRepository(
             if (_activeProfileId.value == target.id) {
                 syncLegacyActiveConfig(normalized, now)
             }
+            cachedClashApiSecret = null
             updatedProfile
         }
     }
@@ -256,6 +303,7 @@ class ConfigRepository(
             _activeProfileId.value
         }
         persistProfiles(remaining, newActiveId)
+        cachedClashApiSecret = null
         val now = System.currentTimeMillis()
         if (newActiveId != null) {
             val content = runCatching { profileFile(newActiveId).readText(Charsets.UTF_8) }.getOrNull()
@@ -289,15 +337,40 @@ class ConfigRepository(
         _splitTunnelConfig.value = cleaned
     }
 
+    /**
+     * 保存用户选择的出站路由模式（规则 / 全局 / 直连）。
+     */
+    fun saveOutboundMode(mode: OutboundMode) {
+        prefs.edit().putString(KEY_OUTBOUND_MODE, mode.apiValue).apply()
+        _outboundMode.value = mode
+    }
+
+    private fun loadOutboundMode(): OutboundMode {
+        return OutboundMode.fromValue(prefs.getString(KEY_OUTBOUND_MODE, OutboundMode.RULE.apiValue))
+    }
+
     private fun syncLegacyActiveConfig(normalized: String, updatedAt: Long) {
         prefs.edit()
             .putString(configAdapter.storageKey, normalized)
             .putLong(KEY_UPDATED_AT, updatedAt)
             .apply()
+        cachedClashApiSecret = null
         _configUpdatedAt.value = updatedAt
     }
 
     private fun profileFile(id: String): File = File(profilesDir, "$id.cfg")
+
+    /**
+     * 先写临时文件再原子替换，避免并发的 Clash API 请求读取到半截配置。
+     */
+    private fun writeProfileFile(file: File, content: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            file.writeText(content, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
 
     private fun profilesStorageKey(): String = "${KEY_PROFILES_PREFIX}_${configAdapter.configFormat}"
     private fun activeProfileKey(): String = "${KEY_ACTIVE_PROFILE_PREFIX}_${configAdapter.configFormat}"
@@ -382,6 +455,7 @@ class ConfigRepository(
         private const val PREFS_NAME = "tvproxy_preferences"
         private const val KEY_SPLIT_MODE = "split_tunnel_mode"
         private const val KEY_SPLIT_PACKAGES = "split_tunnel_packages"
+        private const val KEY_OUTBOUND_MODE = "outbound_route_mode"
         private const val KEY_UPDATED_AT = "config_updated_at"
         private const val KEY_PROFILES_PREFIX = "subscription_profiles"
         private const val KEY_ACTIVE_PROFILE_PREFIX = "active_profile_id"

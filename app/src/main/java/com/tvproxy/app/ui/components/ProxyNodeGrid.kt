@@ -58,7 +58,8 @@ fun ProxyNodeGrid(
     masterSwitchFocusRequester: FocusRequester,
     onSelectNode: (ProxyNode) -> Unit,
     modifier: Modifier = Modifier,
-    topFocusRequester: FocusRequester? = null
+    topFocusRequester: FocusRequester? = null,
+    activeProfileName: String = "默认配置"
 ) {
     Column(
         modifier = modifier
@@ -80,7 +81,7 @@ fun ProxyNodeGrid(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "共 ${nodes.size} 个节点",
+                text = "订阅：$activeProfileName · 共 ${nodes.size} 个节点",
                 color = TVProxyColors.TextSecondary,
                 fontSize = 13.sp
             )
@@ -125,7 +126,7 @@ fun ProxyNodeGrid(
             ) {
                 itemsIndexed(
                     items = nodes,
-                    key = { _, item -> item.name }
+                    key = { index, item -> "${index}_${item.name}" }
                 ) { index, node ->
                     val isFirstRow = index < GRID_COLUMNS
                     val isLeftColumn = index % GRID_COLUMNS == 0

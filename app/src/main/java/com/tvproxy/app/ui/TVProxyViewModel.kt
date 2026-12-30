@@ -1,6 +1,7 @@
 package com.tvproxy.app.ui
 
 import android.app.Application
+import android.net.VpnService
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +9,7 @@ import com.tvproxy.app.TVProxyApplication
 import com.tvproxy.app.core.CoreKernelProvider
 import com.tvproxy.app.core.KernelApiClient
 import com.tvproxy.app.model.ConnectionSummary
+import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.TVProxyUiState
 import com.tvproxy.app.model.TrafficStats
@@ -49,6 +51,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
             activeProfileName = configRepository.getActiveProfile()?.name ?: "默认配置",
             profiles = configRepository.profiles.value,
             activeProfileId = configRepository.activeProfileId.value,
+            outboundMode = configRepository.outboundMode.value,
             splitTunnelConfig = configRepository.splitTunnelConfig.value,
             lanServerUrl = "http://${QrCodeGenerator.getLanIpv4Address()}:${LanConfigServer.DEFAULT_PORT}"
         )
@@ -82,11 +85,24 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     port = LanConfigServer.DEFAULT_PORT,
                     configRepository = configRepository,
                     installedAppsProvider = { _uiState.value.installedApps },
+                    uiStateProvider = { _uiState.value },
                     onConfigUpdated = {
                         TVProxyVpnService.reloadIfRunning(app)
                     },
                     onSplitTunnelUpdated = {
                         TVProxyVpnService.reloadIfRunning(app)
+                    },
+                    onOutboundModeUpdated = { mode ->
+                        applyOutboundModeToKernel(mode)
+                    },
+                    onSelectNode = { nodeName ->
+                        selectNodeByName(nodeName)
+                    },
+                    onTestAllDelays = {
+                        testAllNodesDelay()
+                    },
+                    onToggleVpn = {
+                        toggleVpnFromLan()
                     }
                 )
                 server.start()
@@ -131,18 +147,35 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             combine(
                 configRepository.profiles,
-                configRepository.activeProfileId
-            ) { profiles, activeId ->
-                profiles to activeId
-            }.collect { (profiles, activeId) ->
+                configRepository.activeProfileId,
+                configRepository.configUpdatedAt
+            ) { profiles, activeId, updatedAt ->
+                Triple(profiles, activeId, updatedAt)
+            }.collect { (profiles, activeId, _) ->
                 val activeName = profiles.firstOrNull { it.id == activeId }?.name ?: "默认配置"
-                _uiState.update {
-                    it.copy(
+                val preview = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    configRepository.getLocalNodesPreview()
+                }
+                _uiState.update { current ->
+                    val delayMap = current.nodes.associateBy({ it.name }, { it.delayMs })
+                    val mergedNodes = preview.nodes.map { node ->
+                        node.copy(delayMs = delayMap[node.name])
+                    }
+                    current.copy(
                         profiles = profiles,
                         activeProfileId = activeId,
-                        activeProfileName = activeName
+                        activeProfileName = activeName,
+                        activeGroupName = preview.groupName,
+                        selectedNodeName = preview.selectedNode,
+                        nodes = mergedNodes
                     )
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            configRepository.outboundMode.collect { mode ->
+                _uiState.update { it.copy(outboundMode = mode) }
             }
         }
     }
@@ -203,14 +236,71 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectNode(node: ProxyNode) {
         val group = _uiState.value.activeGroupName
-        viewModelScope.launch {
-            apiClient.selectProxyNode(group, node.name).onSuccess {
-                _uiState.update { state ->
-                    state.copy(
-                        selectedNodeName = node.name,
-                        nodes = state.nodes.map { it.copy(isSelected = it.name == node.name) }
-                    )
+        // 立即更新 TV 界面选中态并持久化默认节点（未开启代理时也可提前选节点）
+        _uiState.update { state ->
+            state.copy(
+                selectedNodeName = node.name,
+                nodes = state.nodes.map { it.copy(isSelected = it.name == node.name) }
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            configRepository.updatePreferredNode(group, node.name)
+            if (_uiState.value.vpnState == VpnState.RUNNING) {
+                apiClient.selectProxyNode(group, node.name)
+            }
+        }
+    }
+
+    fun selectNodeByName(nodeName: String): Boolean {
+        val target = _uiState.value.nodes.firstOrNull { it.name == nodeName } ?: return false
+        selectNode(target)
+        return true
+    }
+
+    fun selectProfile(profileId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            configRepository.selectProfile(profileId).onSuccess {
+                TVProxyVpnService.reloadIfRunning(app)
+            }
+        }
+    }
+
+    private fun toggleVpnFromLan(): Pair<Boolean, String> {
+        return when (_uiState.value.vpnState) {
+            VpnState.RUNNING, VpnState.STARTING -> {
+                TVProxyVpnService.stop(app)
+                true to "已断开电视端代理"
+            }
+
+            VpnState.STOPPED, VpnState.ERROR -> {
+                if (VpnService.prepare(app) != null) {
+                    false to "首次启动需先在电视端按一次 OK 同意系统 VPN 授权"
+                } else {
+                    TVProxyVpnService.start(app)
+                    true to "正在启动电视端代理..."
                 }
+            }
+
+            VpnState.STOPPING -> false to "正在断开中，请稍候"
+        }
+    }
+
+    fun setOutboundMode(mode: OutboundMode) {
+        configRepository.saveOutboundMode(mode)
+        _uiState.update { it.copy(outboundMode = mode) }
+        applyOutboundModeToKernel(mode)
+    }
+
+    fun cycleOutboundMode() {
+        setOutboundMode(_uiState.value.outboundMode.next())
+    }
+
+    private fun applyOutboundModeToKernel(mode: OutboundMode) {
+        if (_uiState.value.vpnState != VpnState.RUNNING) return
+        viewModelScope.launch(Dispatchers.IO) {
+            apiClient.setOutboundMode(mode.apiValue).onFailure {
+                // 若当前配置不含 clash_mode 规则，回退到热重载以应用新默认模式
+                TVProxyVpnService.reloadIfRunning(app)
             }
         }
     }

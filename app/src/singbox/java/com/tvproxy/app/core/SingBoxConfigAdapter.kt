@@ -50,8 +50,8 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
               },
               "dns": {
                 "servers": [
-                  { "tag": "dns_remote", "address": "https://1.1.1.1/dns-query" },
-                  { "tag": "dns_local", "address": "223.5.5.5", "detour": "direct" }
+                  { "type": "https", "tag": "dns_remote", "server": "1.1.1.1", "detour": "PROXY" },
+                  { "type": "udp", "tag": "dns_local", "server": "223.5.5.5" }
                 ],
                 "final": "dns_remote"
               },
@@ -64,8 +64,7 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
                   "mtu": 9000,
                   "auto_route": true,
                   "strict_route": false,
-                  "stack": "system",
-                  "sniff": true
+                  "stack": "system"
                 }
               ],
               "outbounds": [
@@ -78,14 +77,18 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
                 {
                   "type": "direct",
                   "tag": "direct"
-                },
-                {
-                  "type": "block",
-                  "tag": "block"
                 }
               ],
               "route": {
                 "auto_detect_interface": true,
+                "default_domain_resolver": "dns_local",
+                "rules": [
+                  { "action": "sniff" },
+                  { "protocol": "dns", "action": "hijack-dns" },
+                  { "ip_is_private": true, "outbound": "direct" },
+                  { "clash_mode": "direct", "outbound": "direct" },
+                  { "clash_mode": "global", "outbound": "PROXY" }
+                ],
                 "final": "PROXY"
               },
               "experimental": {

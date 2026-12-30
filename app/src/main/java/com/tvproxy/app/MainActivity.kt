@@ -58,7 +58,9 @@ class MainActivity : ComponentActivity() {
                     onSelectNode = viewModel::selectNode,
                     onTestAllDelays = viewModel::testAllNodesDelay,
                     onOpenQrDialog = viewModel::openQrDialog,
-                    onDismissQrDialog = viewModel::dismissQrDialog
+                    onDismissQrDialog = viewModel::dismissQrDialog,
+                    onCycleOutboundMode = viewModel::cycleOutboundMode,
+                    onSelectProfile = viewModel::selectProfile
                 )
             }
         }

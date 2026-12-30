@@ -5,9 +5,11 @@ import android.util.Log
 import com.tvproxy.app.data.ConfigRepository
 import com.tvproxy.app.data.SubscriptionConverter
 import com.tvproxy.app.model.InstalledAppInfo
+import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
 import com.tvproxy.app.model.SubscriptionProfile
+import com.tvproxy.app.model.TVProxyUiState
 import com.tvproxy.app.vpn.VpnStateHolder
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
@@ -26,8 +28,13 @@ class LanConfigServer(
     port: Int = DEFAULT_PORT,
     private val configRepository: ConfigRepository,
     private val installedAppsProvider: () -> List<InstalledAppInfo>,
+    private val uiStateProvider: () -> TVProxyUiState = { TVProxyUiState() },
     private val onConfigUpdated: () -> Unit,
-    private val onSplitTunnelUpdated: (SplitTunnelConfig) -> Unit
+    private val onSplitTunnelUpdated: (SplitTunnelConfig) -> Unit,
+    private val onOutboundModeUpdated: (OutboundMode) -> Unit = {},
+    private val onSelectNode: (String) -> Boolean = { false },
+    private val onTestAllDelays: () -> Unit = {},
+    private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" }
 ) : NanoHTTPD("0.0.0.0", port) {
 
     override fun serve(session: IHTTPSession): Response {
@@ -53,6 +60,11 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/qr/decode" -> handleDecodeQr(session)
                 method == Method.GET && uri == "/api/apps" -> handleGetApps()
                 method == Method.POST && uri == "/api/split-tunnel" -> handlePostSplitTunnel(session)
+                method == Method.POST && uri == "/api/outbound-mode" -> handlePostOutboundMode(session)
+                method == Method.GET && uri == "/api/nodes" -> handleGetNodes()
+                method == Method.POST && uri == "/api/nodes/select" -> handleSelectNode(session)
+                method == Method.POST && uri == "/api/nodes/test-all" -> handleTestAllNodes()
+                method == Method.POST && uri == "/api/vpn/toggle" -> handleToggleVpn()
                 else -> jsonResponse(
                     Response.Status.NOT_FOUND,
                     JSONObject().put("error", "Not Found: $uri")
@@ -73,6 +85,7 @@ class LanConfigServer(
     private fun handleGetStatus(): Response {
         val split = configRepository.splitTunnelConfig.value
         val activeProfile = configRepository.getActiveProfile()
+        val ui = uiStateProvider()
         val payload = JSONObject().apply {
             put("coreName", configRepository.coreName)
             put("configFormat", configRepository.configFormat)
@@ -80,10 +93,17 @@ class LanConfigServer(
             put("vpnMessage", VpnStateHolder.message.value)
             put("splitMode", split.mode.name)
             put("splitPackageCount", split.packages.size)
+            put("outboundMode", configRepository.outboundMode.value.apiValue)
             put("installedAppCount", installedAppsProvider().size)
             put("activeProfileName", activeProfile?.name ?: "默认配置")
-            put("activeProfileNodeCount", activeProfile?.nodeCount ?: 0)
+            put("activeProfileNodeCount", ui.nodes.size.takeIf { it > 0 } ?: (activeProfile?.nodeCount ?: 0))
             put("profileCount", configRepository.profiles.value.size)
+            put("selectedNodeName", ui.selectedNodeName)
+            put("activeGroupName", ui.activeGroupName)
+            put("downloadBps", ui.traffic.downloadBytesPerSec)
+            put("uploadBps", ui.traffic.uploadBytesPerSec)
+            put("activeConnections", ui.connections.activeConnections)
+            put("totalTrafficBytes", ui.connections.downloadTotalBytes + ui.connections.uploadTotalBytes)
         }
         return jsonResponse(Response.Status.OK, payload)
     }
@@ -425,6 +445,93 @@ class LanConfigServer(
         )
     }
 
+    private fun handlePostOutboundMode(session: IHTTPSession): Response {
+        val body = readRequestBody(session)
+        if (body.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "模式不能为空"))
+        }
+        val obj = JSONObject(body)
+        val rawMode = obj.optString("mode").trim()
+        val mode = OutboundMode.fromValue(rawMode)
+        configRepository.saveOutboundMode(mode)
+        onOutboundModeUpdated(mode)
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("ok", true)
+                .put("mode", mode.apiValue)
+                .put("message", "已切换至「${mode.label}」（${mode.summary}）")
+        )
+    }
+
+    private fun handleGetNodes(): Response {
+        val ui = uiStateProvider()
+        val arr = JSONArray().apply {
+            ui.nodes.forEach { node ->
+                put(
+                    JSONObject()
+                        .put("name", node.name)
+                        .put("type", node.type)
+                        .put("delayMs", node.delayMs ?: JSONObject.NULL)
+                        .put("isSelected", node.isSelected)
+                        .put("isTesting", node.isTesting)
+                )
+            }
+        }
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("groupName", ui.activeGroupName)
+                .put("selectedNode", ui.selectedNodeName)
+                .put("isTestingAllDelays", ui.isTestingAllDelays)
+                .put("vpnState", ui.vpnState.name)
+                .put("nodes", arr)
+        )
+    }
+
+    private fun handleSelectNode(session: IHTTPSession): Response {
+        val obj = JSONObject(readRequestBody(session))
+        val name = obj.optString("name").trim()
+        if (name.isBlank()) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("ok", false).put("error", "缺少节点名称"))
+        }
+        val ok = onSelectNode(name)
+        return if (ok) {
+            jsonResponse(
+                Response.Status.OK,
+                JSONObject().put("ok", true).put("message", "已切换至节点「$name」")
+            )
+        } else {
+            jsonResponse(
+                Response.Status.NOT_FOUND,
+                JSONObject().put("ok", false).put("error", "未找到节点「$name」")
+            )
+        }
+    }
+
+    private fun handleTestAllNodes(): Response {
+        val ui = uiStateProvider()
+        if (ui.vpnState.name != "RUNNING") {
+            return jsonResponse(
+                Response.Status.BAD_REQUEST,
+                JSONObject().put("ok", false).put("error", "请先开启电视端代理后再测速")
+            )
+        }
+        onTestAllDelays()
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject().put("ok", true).put("message", "已开始并发测速，延迟结果将自动刷新")
+        )
+    }
+
+    private fun handleToggleVpn(): Response {
+        val (ok, message) = onToggleVpn()
+        return jsonResponse(
+            if (ok) Response.Status.OK else Response.Status.BAD_REQUEST,
+            JSONObject().put("ok", ok).put("message", message).put("error", if (ok) "" else message)
+        )
+    }
+
     private fun profileToJson(profile: SubscriptionProfile): JSONObject {
         return JSONObject().apply {
             put("id", profile.id)
@@ -755,6 +862,46 @@ class LanConfigServer(
                 .app-pkg { font-size: 11px; color: var(--muted); word-break: break-all; }
                 .app-item input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent-btn); }
 
+                /* Node grid (FlClash Proxy tab style) */
+                .node-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+                .node-card {
+                  background: var(--card);
+                  border: 1.5px solid var(--border);
+                  border-radius: 18px;
+                  padding: 13px 14px;
+                  cursor: pointer;
+                  display: flex;
+                  flex-direction: column;
+                  justify-content: space-between;
+                  min-height: 82px;
+                }
+                .node-card.active {
+                  background: var(--pill);
+                  border-color: var(--border-active);
+                }
+                .node-name {
+                  font-size: 14px;
+                  font-weight: 700;
+                  line-height: 1.3;
+                  display: -webkit-box;
+                  -webkit-line-clamp: 2;
+                  -webkit-box-orient: vertical;
+                  overflow: hidden;
+                  word-break: break-word;
+                }
+                .node-foot {
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  margin-top: 8px;
+                  font-size: 12px;
+                }
+                .node-type { color: var(--muted); }
+                .delay-good { color: var(--green); font-weight: 700; }
+                .delay-mid { color: #d97706; font-weight: 700; }
+                .delay-bad { color: var(--red); font-weight: 700; }
+                .delay-none { color: var(--muted); }
+
                 /* Floating Bottom Pill Nav (FlClash signature) */
                 .bottom-nav {
                   position: fixed;
@@ -776,7 +923,7 @@ class LanConfigServer(
                   background: transparent;
                   color: var(--muted);
                   border-radius: 999px;
-                  padding: 8px 20px;
+                  padding: 8px 14px;
                   display: flex;
                   flex-direction: column;
                   align-items: center;
@@ -784,7 +931,7 @@ class LanConfigServer(
                   font-size: 11px;
                   font-weight: 600;
                   cursor: pointer;
-                  min-width: 78px;
+                  min-width: 66px;
                 }
                 .nav-item.active {
                   background: var(--pill);
@@ -887,7 +1034,27 @@ class LanConfigServer(
                   <div id="profileList" class="profile-list"></div>
                 </section>
 
-                <!-- TAB 2: 仪表盘 -->
+                <!-- TAB 2: 代理（对标 FlClash 代理节点网格） -->
+                <section id="tab-proxies" style="display:none">
+                  <div class="top-bar">
+                    <h1 class="page-title">代理</h1>
+                    <div class="header-actions">
+                      <button class="icon-btn solo" title="全部测速" onclick="testAllDelays()">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="card" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between">
+                    <div>
+                      <div style="font-size:15px;font-weight:700" id="proxyGroupTitle">PROXY</div>
+                      <div style="font-size:12px;color:var(--muted)" id="proxySelectedHint">当前：未选择</div>
+                    </div>
+                    <span class="expire-chip" id="proxyCountChip">0 节点</span>
+                  </div>
+                  <div id="nodeGrid" class="node-grid"></div>
+                </section>
+
+                <!-- TAB 3: 仪表盘 -->
                 <section id="tab-dashboard" style="display:none">
                   <div class="top-bar">
                     <h1 class="page-title">仪表盘</h1>
@@ -896,11 +1063,12 @@ class LanConfigServer(
 
                   <div class="card">
                     <div class="card-title">
-                      <span>当前运行内核</span>
-                      <span id="dashCoreName">__CORE_NAME__</span>
+                      <span>网络速度 · <span id="dashCoreName">__CORE_NAME__</span></span>
+                      <span id="dashSpeedInline">↑ 0B/s &nbsp; ↓ 0B/s</span>
                     </div>
                     <div class="stat-big" id="dashStatusMsg">正在同步电视端状态...</div>
-                    <div class="stat-sub">电视端通过局域网 8080 端口实时同步配置与分流</div>
+                    <div class="stat-sub" id="dashConnSub">活跃连接 0 · 累计流量 0 B</div>
+                    <button class="btn" id="dashToggleBtn" style="margin-top:12px" onclick="toggleTvVpn()">开启电视端代理</button>
                   </div>
 
                   <div class="grid-2">
@@ -910,9 +1078,39 @@ class LanConfigServer(
                       <div class="stat-sub" id="dashNodeCount">0 个节点</div>
                     </div>
                     <div class="card" style="margin-bottom:0">
-                      <div class="card-title"><span>应用分流</span></div>
-                      <div class="stat-big" id="dashSplitMode" style="font-size:17px">全局代理</div>
-                      <div class="stat-sub" id="dashSplitApps">0 个已选应用</div>
+                      <div class="card-title"><span>当前节点</span></div>
+                      <div class="stat-big" id="dashSelectedNode" style="font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">未选择</div>
+                      <div class="stat-sub" id="dashSplitSummary">全局代理 · 0 应用</div>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title">
+                      <span>出站模式</span>
+                      <span id="dashOutboundLabel">规则模式</span>
+                    </div>
+                    <div class="mode-list">
+                      <div class="mode-item" data-outbound="rule" onclick="setOutboundMode('rule')">
+                        <div>
+                          <div>规则</div>
+                          <div class="mode-desc">国内常见域名与局域网直连，海外走代理（推荐）</div>
+                        </div>
+                        <span class="outbound-check"></span>
+                      </div>
+                      <div class="mode-item" data-outbound="global" onclick="setOutboundMode('global')">
+                        <div>
+                          <div>全局</div>
+                          <div class="mode-desc">除局域网外，所有流量统一走代理</div>
+                        </div>
+                        <span class="outbound-check"></span>
+                      </div>
+                      <div class="mode-item" data-outbound="direct" onclick="setOutboundMode('direct')">
+                        <div>
+                          <div>直连</div>
+                          <div class="mode-desc">所有流量直接连接，不经过代理节点</div>
+                        </div>
+                        <span class="outbound-check"></span>
+                      </div>
                     </div>
                   </div>
 
@@ -970,11 +1168,15 @@ class LanConfigServer(
                 </section>
               </div>
 
-              <!-- 底部悬浮胶囊导航栏（复刻 FlClash） -->
+              <!-- 底部悬浮胶囊导航栏（复刻 FlClash 四栏） -->
               <nav class="bottom-nav">
                 <button class="nav-item active" data-tab="profiles" onclick="switchNav('profiles', this)">
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                   <span>配置</span>
+                </button>
+                <button class="nav-item" data-tab="proxies" onclick="switchNav('proxies', this)">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+                  <span>代理</span>
                 </button>
                 <button class="nav-item" data-tab="dashboard" onclick="switchNav('dashboard', this)">
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
@@ -1076,6 +1278,8 @@ class LanConfigServer(
                 let selectedPkgs = new Set();
                 let allApps = [];
                 let profilesData = { activeProfileId: null, profiles: [] };
+                // 订阅名称来自远程文件名/用户输入，避免直接拼进内联 JS 字符串造成引号注入
+                let profileNamesById = {};
 
                 function showToast(msg) {
                   const el = document.getElementById('toast');
@@ -1115,12 +1319,17 @@ class LanConfigServer(
                   return Math.floor(diffSec / 86400) + ' 天前';
                 }
 
+                let activeTab = 'profiles';
+
                 function switchNav(tab, btn) {
+                  activeTab = tab;
                   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
                   if (btn) btn.classList.add('active');
-                  ['profiles', 'dashboard', 'split'].forEach(t => {
+                  ['profiles', 'proxies', 'dashboard', 'split'].forEach(t => {
                     document.getElementById('tab-' + t).style.display = t === tab ? 'block' : 'none';
                   });
+                  if (tab === 'proxies') loadNodes();
+                  if (tab === 'dashboard') loadStatus();
                 }
 
                 function closeSheets() {
@@ -1206,7 +1415,7 @@ class LanConfigServer(
                         '<span class="time-label">' + formatRelativeTime(p.updatedAtMs) + '</span>' +
                         '<div class="mini-actions">' +
                           (p.url ? '<button class="mini-btn" title="更新订阅" onclick="event.stopPropagation();refreshOneProfile(\'' + p.id + '\')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>' : '') +
-                          '<button class="mini-btn danger" title="删除" onclick="event.stopPropagation();deleteProfile(\'' + p.id + '\',\'' + escapeHtml(p.name) + '\')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg></button>' +
+                          '<button class="mini-btn danger" title="删除" onclick="event.stopPropagation();deleteProfile(\'' + p.id + '\')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg></button>' +
                         '</div>' +
                       '</div>' +
                     '</div>';
@@ -1216,6 +1425,8 @@ class LanConfigServer(
                 async function loadProfiles() {
                   const r = await fetch('/api/profiles');
                   profilesData = await r.json();
+                  profileNamesById = {};
+                  (profilesData.profiles || []).forEach(p => { profileNamesById[p.id] = p.name; });
                   renderProfiles();
                 }
 
@@ -1224,14 +1435,112 @@ class LanConfigServer(
                   const isRunning = s.vpnState === 'RUNNING';
                   const pill = document.getElementById('dashVpnPill');
                   pill.classList.toggle('on', isRunning);
-                  document.getElementById('dashVpnText').textContent = isRunning ? '运行中' : '未启动';
+                  document.getElementById('dashVpnText').textContent = isRunning ? '运行中' : (s.vpnState === 'ERROR' ? '异常' : '未启动');
                   document.getElementById('dashCoreName').textContent = s.coreName || '__CORE_NAME__';
                   document.getElementById('dashStatusMsg').textContent = s.vpnMessage || '代理未启动';
+                  document.getElementById('dashSpeedInline').textContent =
+                    '↑ ' + formatBytes(s.uploadBps || 0) + '/s   ↓ ' + formatBytes(s.downloadBps || 0) + '/s';
+                  document.getElementById('dashConnSub').textContent =
+                    '活跃连接 ' + (s.activeConnections || 0) + ' · 累计流量 ' + formatBytes(s.totalTrafficBytes || 0);
+                  const toggleBtn = document.getElementById('dashToggleBtn');
+                  if (toggleBtn) {
+                    toggleBtn.textContent = isRunning ? '断开电视端代理' : '开启电视端代理';
+                    toggleBtn.className = isRunning ? 'btn soft' : 'btn';
+                  }
                   document.getElementById('dashProfileName').textContent = s.activeProfileName || '默认配置';
                   document.getElementById('dashNodeCount').textContent = (s.activeProfileNodeCount || 0) + ' 个节点';
+                  document.getElementById('dashSelectedNode').textContent = s.selectedNodeName || '未选择';
                   const modeMap = { GLOBAL: '全局代理', WHITELIST: '白名单', BLACKLIST: '黑名单' };
-                  document.getElementById('dashSplitMode').textContent = modeMap[s.splitMode] || s.splitMode;
-                  document.getElementById('dashSplitApps').textContent = (s.splitPackageCount || 0) + ' 个已选应用';
+                  document.getElementById('dashSplitSummary').textContent =
+                    (modeMap[s.splitMode] || s.splitMode) + ' · ' + (s.splitPackageCount || 0) + ' 应用';
+                  renderOutboundMode(s.outboundMode || 'rule');
+                }
+
+                let cachedNodes = [];
+
+                async function loadNodes() {
+                  const data = await (await fetch('/api/nodes')).json();
+                  const nodes = data.nodes || [];
+                  cachedNodes = nodes;
+                  document.getElementById('proxyGroupTitle').textContent = data.groupName || 'PROXY';
+                  document.getElementById('proxySelectedHint').textContent =
+                    '当前：' + (data.selectedNode || '未选择') + (data.isTestingAllDelays ? '（测速中...）' : '');
+                  document.getElementById('proxyCountChip').textContent = nodes.length + ' 节点';
+                  const grid = document.getElementById('nodeGrid');
+                  if (!nodes.length) {
+                    grid.innerHTML = '<div class="empty-card" style="grid-column:1 / -1"><div class="empty-title">暂无节点</div><div class="empty-desc">请先在「配置」页导入订阅链接或二维码</div></div>';
+                    return;
+                  }
+                  grid.innerHTML = nodes.map((n, idx) => {
+                    let delayCls = 'delay-none', delayTxt = '-- ms';
+                    if (n.isTesting) { delayTxt = '测速中...'; }
+                    else if (n.delayMs != null) {
+                      delayTxt = n.delayMs + ' ms';
+                      delayCls = n.delayMs < 150 ? 'delay-good' : (n.delayMs < 350 ? 'delay-mid' : 'delay-bad');
+                    }
+                    return '<div class="node-card ' + (n.isSelected ? 'active' : '') + '" onclick="selectNodeByIndex(' + idx + ')">' +
+                      '<div class="node-name">' + escapeHtml(n.name) + '</div>' +
+                      '<div class="node-foot">' +
+                        '<span class="node-type">' + escapeHtml(n.type) + '</span>' +
+                        '<span class="' + delayCls + '">' + delayTxt + '</span>' +
+                      '</div>' +
+                    '</div>';
+                  }).join('');
+                }
+
+                async function selectNodeByIndex(idx) {
+                  const node = cachedNodes[idx];
+                  if (!node) return;
+                  const res = await fetch('/api/nodes/select', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: node.name })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已切换节点');
+                  await Promise.all([loadNodes(), loadStatus()]);
+                }
+
+                async function testAllDelays() {
+                  const res = await fetch('/api/nodes/test-all', { method: 'POST' });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已发起测速');
+                  if (data.ok) {
+                    loadNodes();
+                    setTimeout(loadNodes, 2500);
+                    setTimeout(loadNodes, 5500);
+                  }
+                }
+
+                async function toggleTvVpn() {
+                  const res = await fetch('/api/vpn/toggle', { method: 'POST' });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '已操作');
+                  setTimeout(loadStatus, 900);
+                }
+
+                function renderOutboundMode(mode) {
+                  const labels = { rule: '规则模式', global: '全局模式', direct: '直连模式' };
+                  const el = document.getElementById('dashOutboundLabel');
+                  if (el) el.textContent = labels[mode] || '规则模式';
+                  document.querySelectorAll('[data-outbound]').forEach(item => {
+                    const active = item.dataset.outbound === mode;
+                    item.classList.toggle('selected', active);
+                    const chk = item.querySelector('.outbound-check');
+                    if (chk) chk.textContent = active ? '✓' : '';
+                  });
+                }
+
+                async function setOutboundMode(mode) {
+                  renderOutboundMode(mode);
+                  const res = await fetch('/api/outbound-mode', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode })
+                  });
+                  const data = await res.json();
+                  showToast(data.message || data.error || '模式已更新');
+                  loadStatus();
                 }
 
                 async function submitUrlImport() {
@@ -1384,7 +1693,8 @@ class LanConfigServer(
                   await Promise.all([loadProfiles(), loadStatus()]);
                 }
 
-                async function deleteProfile(id, name) {
+                async function deleteProfile(id) {
+                  const name = profileNamesById[id] || '未命名配置';
                   if (!confirm('确认删除订阅「' + name + '」？')) return;
                   const res = await fetch('/api/profiles/delete', {
                     method: 'POST',
@@ -1459,12 +1769,16 @@ class LanConfigServer(
                 }
 
                 async function bootstrap() {
-                  await Promise.all([loadProfiles(), loadStatus()]);
+                  await Promise.all([loadProfiles(), loadStatus(), loadNodes()]);
                   const appsResp = await (await fetch('/api/apps')).json();
                   allApps = appsResp.apps || [];
                   selectedPkgs = new Set(appsResp.selectedPackages || []);
                   setMode(appsResp.mode || 'GLOBAL');
                   renderApps();
+                  setInterval(() => {
+                    loadStatus().catch(() => {});
+                    if (activeTab === 'proxies') loadNodes().catch(() => {});
+                  }, 3000);
                 }
 
                 bootstrap().catch(err => showToast('加载失败：' + err.message));

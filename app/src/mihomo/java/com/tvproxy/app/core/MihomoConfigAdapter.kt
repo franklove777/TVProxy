@@ -19,6 +19,9 @@ class MihomoConfigAdapter : KernelConfigAdapter {
     override fun normalizeAndValidate(rawConfig: String): String {
         val trimmed = rawConfig.trim()
         require(trimmed.isNotEmpty()) { "Mihomo YAML 配置不能为空" }
+        require(!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            "Mihomo 需要 Clash YAML 配置，当前内容不是 YAML"
+        }
 
         val nonCommentLines = trimmed.lines()
             .map { it.trim() }
@@ -27,20 +30,14 @@ class MihomoConfigAdapter : KernelConfigAdapter {
             "无效的 YAML 配置：未检测到任何键值对"
         }
 
-        val controllerRegex = Regex("(?m)^external-controller\\s*:\\s*(.+)$")
-        val match = controllerRegex.find(trimmed)
-        if (match == null) {
-            return "external-controller: ${ConfigRepository.CLASH_API_ADDRESS}\n$trimmed"
+        // 导入的完整配置可能自带其他端口/0.0.0.0 监听地址，统一强制指向本地 127.0.0.1:9090
+        val controllerRegex = Regex("(?m)^external-controller\\s*:[^\\r\\n]*$")
+        val controllerLine = "external-controller: ${ConfigRepository.CLASH_API_ADDRESS}"
+        return if (controllerRegex.containsMatchIn(trimmed)) {
+            controllerRegex.replaceFirst(trimmed, controllerLine)
+        } else {
+            "$controllerLine\n$trimmed"
         }
-
-        val currentValue = stripYamlScalar(match.groupValues[1])
-        if (currentValue.isBlank()) {
-            return controllerRegex.replaceFirst(
-                trimmed,
-                "external-controller: ${ConfigRepository.CLASH_API_ADDRESS}"
-            )
-        }
-        return trimmed
     }
 
     override fun extractClashApiSecret(configContent: String): String {

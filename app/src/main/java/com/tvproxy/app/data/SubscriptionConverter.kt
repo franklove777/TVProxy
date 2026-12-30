@@ -7,6 +7,8 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.tvproxy.app.model.OutboundMode
+import com.tvproxy.app.model.ProxyNode
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -27,6 +29,12 @@ data class ConvertedConfigResult(
     val configContent: String,
     val nodeCount: Int,
     val sourceFormat: String
+)
+
+data class LocalNodesPreview(
+    val groupName: String = "PROXY",
+    val selectedNode: String = "未选择",
+    val nodes: List<ProxyNode> = emptyList()
 )
 
 /**
@@ -55,42 +63,67 @@ object SubscriptionConverter {
                 "订阅链接必须以 http:// 或 https:// 开头"
             }
 
-            val userAgent = if (preferClashYaml) "clash-verge/v2.0.0" else "clash.meta"
-            val request = Request.Builder()
-                .url(trimmedUrl)
-                .header("User-Agent", userAgent)
-                .header("Accept", "*/*")
-                .get()
-                .build()
-
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("拉取订阅失败：HTTP ${response.code}")
-                }
-                val body = response.body?.string().orEmpty().trim()
-                if (body.isBlank()) {
-                    throw IllegalStateException("订阅内容为空，请检查链接是否有效或已过期")
-                }
-
-                val userInfo = response.header("subscription-userinfo")
-                    ?: response.header("Subscription-Userinfo")
-                    .orEmpty()
-                val (usedBytes, totalBytes, expireSec) = parseUserInfoHeader(userInfo)
-
-                val disposition = response.header("content-disposition")
-                    ?: response.header("Content-Disposition")
-                    .orEmpty()
-                val suggestedName = parseFilenameFromDisposition(disposition)
-                    ?: guessNameFromUrl(trimmedUrl)
-
-                SubscriptionFetchResult(
-                    rawContent = body,
-                    suggestedName = suggestedName,
-                    usedBytes = usedBytes,
-                    totalBytes = totalBytes,
-                    expireEpochSec = expireSec
-                )
+            val candidates = if (preferClashYaml) {
+                listOf("clash-verge/v2.0.0", "clash.meta", "ClashforWindows/0.20.39")
+            } else {
+                listOf("clash.meta", "sing-box/1.12.25", "ClashforWindows/0.20.39")
             }
+
+            var lastError: Throwable? = null
+            for (ua in candidates) {
+                val request = Request.Builder()
+                    .url(trimmedUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "*/*")
+                    .get()
+                    .build()
+
+                try {
+                    httpClient.newCall(request).execute().use { response ->
+                        if (response.code == 403 || response.code == 400 || response.code == 406) {
+                            lastError = IllegalStateException("拉取订阅失败：HTTP ${response.code}")
+                            return@use
+                        }
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("拉取订阅失败：HTTP ${response.code}")
+                        }
+                        val body = response.body?.string().orEmpty().trim()
+                        if (body.isBlank()) {
+                            lastError = IllegalStateException("订阅内容为空，请检查链接是否有效或已过期")
+                            return@use
+                        }
+
+                        val userInfo = response.header("subscription-userinfo")
+                            ?: response.header("Subscription-Userinfo")
+                            .orEmpty()
+                        val (usedBytes, totalBytes, expireSec) = parseUserInfoHeader(userInfo)
+
+                        val disposition = response.header("content-disposition")
+                            ?: response.header("Content-Disposition")
+                            .orEmpty()
+                        val suggestedName = parseFilenameFromDisposition(disposition)
+                            ?: guessNameFromUrl(trimmedUrl)
+
+                        return@runCatching SubscriptionFetchResult(
+                            rawContent = body,
+                            suggestedName = suggestedName,
+                            usedBytes = usedBytes,
+                            totalBytes = totalBytes,
+                            expireEpochSec = expireSec
+                        )
+                    }
+                } catch (e: Exception) {
+                    lastError = e
+                    val msg = e.message.orEmpty().lowercase()
+                    if (msg.contains("timeout") || msg.contains("failed to connect") || msg.contains("unable to resolve")) {
+                        throw IllegalStateException(
+                            "电视直连订阅地址失败（可能该机场域名需翻墙访问）。请先用手机浏览器下载订阅文件后选择「导入本地文件」，或在电视开启代理后再刷新。",
+                            e
+                        )
+                    }
+                }
+            }
+            throw (lastError ?: IllegalStateException("订阅拉取失败，请检查链接是否有效"))
         }
     }
 
@@ -136,6 +169,12 @@ object SubscriptionConverter {
             require(trimmed.isNotBlank()) { "配置内容不能为空" }
 
             if (targetFormat.equals("yaml", ignoreCase = true)) {
+                val looksLikeClashConfig = looksLikeClashYaml(trimmed) ||
+                    Regex("(?mi)^\\s*(?:proxy-providers|proxy-groups)\\s*:").containsMatchIn(trimmed)
+                require(!trimmed.startsWith("{") && !trimmed.startsWith("[") && looksLikeClashConfig) {
+                    "Mihomo 内核需要 Clash YAML 配置（需包含 proxies / proxy-groups 段），" +
+                        "当前内容不是受支持的 Clash YAML，请导入 Clash 订阅或改用 Sing-box 内核"
+                }
                 val nodeCount = countClashProxies(trimmed)
                 return@runCatching ConvertedConfigResult(
                     configContent = trimmed,
@@ -189,6 +228,113 @@ object SubscriptionConverter {
         }
     }
 
+    /**
+     * 直接从本地保存的 Sing-box JSON / Clash YAML 配置中提取节点列表，
+     * 供手机端导入或切换订阅后在电视端立即展示（无需先开启 VPN）。
+     */
+    fun extractPreviewNodes(configContent: String, targetFormat: String): LocalNodesPreview {
+        val trimmed = configContent.trim().removePrefix("\uFEFF")
+        if (trimmed.isBlank()) return LocalNodesPreview()
+
+        if (targetFormat.equals("yaml", ignoreCase = true) || (!trimmed.startsWith("{") && looksLikeClashYaml(trimmed))) {
+            val proxyMaps = extractClashProxyMaps(trimmed)
+            val nodes = proxyMaps.mapIndexedNotNull { idx, map ->
+                val name = map.str("name").ifBlank { return@mapIndexedNotNull null }
+                val type = map.str("type").ifBlank { "Proxy" }
+                ProxyNode(name = name, type = type, isSelected = idx == 0)
+            }
+            return LocalNodesPreview(
+                groupName = "PROXY",
+                selectedNode = nodes.firstOrNull()?.name ?: "未选择",
+                nodes = nodes
+            )
+        }
+
+        return runCatching {
+            val root = JSONObject(trimmed)
+            val outbounds = root.optJSONArray("outbounds") ?: return@runCatching LocalNodesPreview()
+            val nonNodeTypes = setOf("selector", "urltest", "direct", "block", "dns")
+            val typeByTag = mutableMapOf<String, String>()
+            val allProxyTags = mutableListOf<String>()
+
+            var selectorGroupName = "PROXY"
+            var selectorDefault = ""
+            val selectorMembers = mutableListOf<String>()
+
+            for (i in 0 until outbounds.length()) {
+                val obj = outbounds.optJSONObject(i) ?: continue
+                val tag = obj.optString("tag").trim()
+                val type = obj.optString("type").trim()
+                val lowerType = type.lowercase()
+                if (tag.isBlank()) continue
+
+                typeByTag[tag] = type.ifBlank { "Proxy" }
+
+                if (lowerType == "selector" && selectorMembers.isEmpty()) {
+                    selectorGroupName = tag
+                    selectorDefault = obj.optString("default").trim()
+                    val members = obj.optJSONArray("outbounds")
+                    if (members != null) {
+                        for (j in 0 until members.length()) {
+                            val memberTag = members.optString(j).trim()
+                            if (memberTag.isNotBlank() && !memberTag.equals("direct", ignoreCase = true) && !memberTag.equals("block", ignoreCase = true)) {
+                                selectorMembers.add(memberTag)
+                            }
+                        }
+                    }
+                } else if (lowerType !in nonNodeTypes) {
+                    allProxyTags.add(tag)
+                }
+            }
+
+            val orderedTags = if (selectorMembers.isNotEmpty()) selectorMembers else allProxyTags
+            val effectiveSelected = when {
+                selectorDefault.isNotBlank() && selectorDefault in orderedTags -> selectorDefault
+                orderedTags.isNotEmpty() -> orderedTags.first()
+                else -> "未选择"
+            }
+
+            val nodes = orderedTags.map { tag ->
+                ProxyNode(
+                    name = tag,
+                    type = typeByTag[tag] ?: "Proxy",
+                    isSelected = tag == effectiveSelected
+                )
+            }
+            LocalNodesPreview(
+                groupName = selectorGroupName,
+                selectedNode = effectiveSelected,
+                nodes = nodes
+            )
+        }.getOrDefault(LocalNodesPreview())
+    }
+
+    /**
+     * 更新本地保存的 Sing-box 配置中策略组的默认选中节点（用于未开启 VPN 时在 TV 上提前选节点）。
+     */
+    fun updateDefaultSelectedNode(
+        configContent: String,
+        targetFormat: String,
+        groupName: String,
+        nodeName: String
+    ): String? {
+        if (!targetFormat.equals("json", ignoreCase = true)) return null
+        return runCatching {
+            val root = JSONObject(configContent)
+            val outbounds = root.optJSONArray("outbounds") ?: return@runCatching null
+            for (i in 0 until outbounds.length()) {
+                val obj = outbounds.optJSONObject(i) ?: continue
+                if (obj.optString("type").equals("selector", ignoreCase = true) &&
+                    (obj.optString("tag") == groupName || groupName.isBlank())
+                ) {
+                    obj.put("default", nodeName)
+                    return@runCatching root.toString(2)
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
     private fun parseUserInfoHeader(header: String): Triple<Long, Long, Long> {
         if (header.isBlank()) return Triple(0L, 0L, 0L)
         var upload = 0L
@@ -216,9 +362,7 @@ object SubscriptionConverter {
             .find(disposition)
             ?.groupValues?.getOrNull(1)
         if (!utf8Match.isNullOrBlank()) {
-            return runCatching { URLDecoder.decode(utf8Match, "UTF-8") }
-                .getOrDefault(utf8Match)
-                .cleanProfileFilename()
+            return decodePercentComponent(utf8Match).cleanProfileFilename()
         }
         val plainMatch = Regex("filename=\"?([^\";]+)\"?", RegexOption.IGNORE_CASE)
             .find(disposition)
@@ -255,14 +399,11 @@ object SubscriptionConverter {
     }
 
     private fun countClashProxies(yaml: String): Int {
-        return yaml.lineSequence().count { line ->
-            val t = line.trim()
-            (t.startsWith("- {") || t.startsWith("- name:")) && t.contains("server")
-        }
+        return extractClashProxyMaps(yaml).size
     }
 
     private fun looksLikeClashYaml(text: String): Boolean {
-        return Regex("(?m)^\\s*proxies\\s*:").containsMatchIn(text)
+        return Regex("(?mi)^\\s*(?:proxies|proxy)\\s*:(?:\\s*#.*)?$").containsMatchIn(text)
     }
 
     private fun ensureSingBoxTunAndClashApi(root: JSONObject): JSONObject {
@@ -300,7 +441,6 @@ object SubscriptionConverter {
         put("auto_route", true)
         put("strict_route", false)
         put("stack", "system")
-        put("sniff", true)
     }
 
     private fun buildSingBoxConfigFromOutbounds(proxyOutbounds: List<JSONObject>): JSONObject {
@@ -337,9 +477,16 @@ object SubscriptionConverter {
             )
             uniqueOutbounds.forEach { put(it) }
             put(JSONObject().put("type", "direct").put("tag", "direct"))
-            put(JSONObject().put("type", "block").put("tag", "block"))
         }
 
+        val domesticSuffixes = JSONArray().apply {
+            DOMESTIC_DIRECT_DOMAIN_SUFFIXES.forEach { put(it) }
+        }
+
+        // 严格遵循 Sing-box v1.12.25 原生 DNS / Route 规范：
+        // - 使用 type=https / type=udp 替代废弃的 legacy address
+        // - 配置 default_domain_resolver = dns_local 解析节点服务器域名
+        // - 配置 clash_mode (direct / global) + 国内常见域名直连，开箱支持 规则/全局/直连 三模式
         return JSONObject().apply {
             put("log", JSONObject().put("level", "info").put("timestamp", true))
             put(
@@ -350,15 +497,41 @@ object SubscriptionConverter {
                         JSONArray().apply {
                             put(
                                 JSONObject()
+                                    .put("type", "https")
                                     .put("tag", "dns_remote")
-                                    .put("address", "https://1.1.1.1/dns-query")
+                                    .put("server", "1.1.1.1")
                                     .put("detour", "PROXY")
                             )
                             put(
                                 JSONObject()
+                                    .put("type", "udp")
                                     .put("tag", "dns_local")
-                                    .put("address", "223.5.5.5")
-                                    .put("detour", "direct")
+                                    .put("server", "223.5.5.5")
+                            )
+                        }
+                    )
+                    put(
+                        "rules",
+                        JSONArray().apply {
+                            put(
+                                JSONObject()
+                                    .put("clash_mode", "direct")
+                                    .put("server", "dns_local")
+                            )
+                            put(
+                                JSONObject()
+                                    .put("clash_mode", "global")
+                                    .put("server", "dns_remote")
+                            )
+                            put(
+                                JSONObject()
+                                    .put(
+                                        "domain_suffix",
+                                        JSONArray().apply {
+                                            DOMESTIC_DIRECT_DOMAIN_SUFFIXES.forEach { put(it) }
+                                        }
+                                    )
+                                    .put("server", "dns_local")
                             )
                         }
                     )
@@ -371,10 +544,20 @@ object SubscriptionConverter {
                 "route",
                 JSONObject().apply {
                     put("auto_detect_interface", true)
+                    put("default_domain_resolver", "dns_local")
                     put(
                         "rules",
                         JSONArray().apply {
+                            put(JSONObject().put("action", "sniff"))
+                            put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
                             put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
+                            put(JSONObject().put("clash_mode", "direct").put("outbound", "direct"))
+                            put(JSONObject().put("clash_mode", "global").put("outbound", "PROXY"))
+                            put(
+                                JSONObject()
+                                    .put("domain_suffix", domesticSuffixes)
+                                    .put("outbound", "direct")
+                            )
                         }
                     )
                     put("final", "PROXY")
@@ -386,11 +569,89 @@ object SubscriptionConverter {
                     "clash_api",
                     JSONObject()
                         .put("external_controller", ConfigRepository.CLASH_API_ADDRESS)
-                        .put("default_mode", "rule")
+                        .put("default_mode", OutboundMode.RULE.apiValue)
                 )
             )
         }
     }
+
+    /**
+     * 将用户选定的出站模式（rule / global / direct）写入内核启动配置，
+     * 并确保 Sing-box 路由规则包含 `clash_mode` 分支以支持实时热切换。
+     */
+    fun applyOutboundMode(
+        configContent: String,
+        targetFormat: String,
+        mode: OutboundMode
+    ): String {
+        if (targetFormat.equals("yaml", ignoreCase = true)) {
+            return if (Regex("(?mi)^mode\\s*:").containsMatchIn(configContent)) {
+                configContent.replace(Regex("(?mi)^mode\\s*:.*$"), "mode: ${mode.apiValue}")
+            } else {
+                "mode: ${mode.apiValue}\n$configContent"
+            }
+        }
+
+        return runCatching {
+            val root = JSONObject(configContent)
+            val experimental = root.optJSONObject("experimental") ?: JSONObject().also {
+                root.put("experimental", it)
+            }
+            val clashApi = experimental.optJSONObject("clash_api") ?: JSONObject().also {
+                experimental.put("clash_api", it)
+            }
+            clashApi.put("default_mode", mode.apiValue)
+
+            val route = root.optJSONObject("route") ?: JSONObject().also { root.put("route", it) }
+            val existingRules = route.optJSONArray("rules") ?: JSONArray()
+            var hasDirectModeRule = false
+            var hasGlobalModeRule = false
+            for (i in 0 until existingRules.length()) {
+                val r = existingRules.optJSONObject(i) ?: continue
+                when (r.optString("clash_mode").lowercase()) {
+                    "direct" -> hasDirectModeRule = true
+                    "global" -> hasGlobalModeRule = true
+                }
+            }
+            if (!hasDirectModeRule || !hasGlobalModeRule) {
+                val finalOutbound = route.optString("final").ifBlank { "PROXY" }
+                val mergedRules = JSONArray()
+                // 先保留前置协议动作规则（sniff / hijack-dns）与私网直连，再插入 clash_mode 分支
+                var inserted = false
+                for (i in 0 until existingRules.length()) {
+                    val r = existingRules.optJSONObject(i)
+                    val isPreAction = r != null && (r.has("action") || r.optBoolean("ip_is_private", false))
+                    if (!isPreAction && !inserted) {
+                        if (!hasDirectModeRule) mergedRules.put(JSONObject().put("clash_mode", "direct").put("outbound", "direct"))
+                        if (!hasGlobalModeRule) mergedRules.put(JSONObject().put("clash_mode", "global").put("outbound", finalOutbound))
+                        inserted = true
+                    }
+                    mergedRules.put(existingRules.get(i))
+                }
+                if (!inserted) {
+                    if (!hasDirectModeRule) mergedRules.put(JSONObject().put("clash_mode", "direct").put("outbound", "direct"))
+                    if (!hasGlobalModeRule) mergedRules.put(JSONObject().put("clash_mode", "global").put("outbound", finalOutbound))
+                }
+                route.put("rules", mergedRules)
+            }
+            root.toString(2)
+        }.getOrDefault(configContent)
+    }
+
+    private val DOMESTIC_DIRECT_DOMAIN_SUFFIXES = listOf(
+        "cn",
+        "qq.com", "weixin.com", "wechat.com", "qpic.cn",
+        "bilibili.com", "bilivideo.com", "hdslb.com",
+        "iqiyi.com", "qiyi.com", "youku.com", "mgtv.com", "cctv.com",
+        "douyin.com", "toutiao.com", "bytedance.com", "kuaishou.com",
+        "baidu.com", "bdstatic.com", "taobao.com", "tmall.com", "alicdn.com", "aliyun.com", "alipay.com",
+        "jd.com", "360buyimg.com", "pinduoduo.com",
+        "mi.com", "miui.com", "xiaomi.com", "huawei.com", "dangbei.com", "huan.tv",
+        "netease.com", "163.com", "126.com", "weibo.com", "zhihu.com", "douban.com",
+        "meituan.com", "dianping.com", "ctrip.com", "amap.com",
+        "feishu.cn", "dingtalk.com", "wps.cn", "csdn.net", "gitee.com",
+        "sohu.com", "le.com", "xunlei.com", "kugou.com", "kuwo.cn", "qqmusic.com"
+    )
 
     // ==================== Clash YAML -> Sing-box Outbound 解析 ====================
 
@@ -401,7 +662,9 @@ object SubscriptionConverter {
 
     private fun extractClashProxyMaps(yaml: String): List<Map<String, Any>> {
         val lines = yaml.replace("\r\n", "\n").split("\n")
-        val proxiesIndex = lines.indexOfFirst { Regex("^\\s*proxies\\s*:\\s*$").matches(it) }
+        val proxiesIndex = lines.indexOfFirst {
+            Regex("^\\s*(?:proxies|proxy)\\s*:(?:\\s*#.*)?$", RegexOption.IGNORE_CASE).matches(it)
+        }
         if (proxiesIndex < 0) return emptyList()
 
         val proxiesIndent = lines[proxiesIndex].indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
@@ -431,13 +694,15 @@ object SubscriptionConverter {
                 break
             }
 
-            // 单行流式写法：- { name: ..., type: ss, ... }
-            if (trimmed.startsWith("- {") && trimmed.endsWith("}")) {
-                flushBlock()
-                val flowBody = trimmed.removePrefix("-").trim()
-                val parsed = parseYamlFlowObject(flowBody)
-                if (parsed.isNotEmpty()) result.add(parsed)
-                continue
+            // 单行流式写法：- { name: ..., type: ss, ... } 或 -{...}
+            if (trimmed.startsWith("-")) {
+                val flowCandidate = trimmed.removePrefix("-").trim()
+                if (flowCandidate.startsWith("{") && flowCandidate.endsWith("}")) {
+                    flushBlock()
+                    val parsed = parseYamlFlowObject(flowCandidate)
+                    if (parsed.isNotEmpty()) result.add(parsed)
+                    continue
+                }
             }
 
             // 块状条目起始：- name: xxx
@@ -608,16 +873,29 @@ object SubscriptionConverter {
         return this[key] as? Map<String, Any> ?: emptyMap()
     }
 
+    private val VALID_SS_METHODS = setOf(
+        "none",
+        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+        "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"
+    )
+
+    private val VALID_VMESS_SECURITIES = setOf(
+        "auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"
+    )
+
     private fun convertClashProxyMapToSingBox(map: Map<String, Any>): JSONObject? {
         val type = map.str("type").lowercase()
         val tag = map.str("name").ifBlank { return null }
         val server = map.str("server").ifBlank { return null }
+        if (server.any { it.isWhitespace() }) return null
         val port = map.intVal("port")
-        if (port <= 0) return null
+        if (port !in 1..65535) return null
 
         return when (type) {
             "ss", "shadowsocks" -> {
-                val method = map.str("cipher", "method").ifBlank { return null }
+                val method = map.str("cipher", "method").lowercase().ifBlank { return null }
+                if (method !in VALID_SS_METHODS) return null
                 val password = map.str("password")
                 JSONObject().apply {
                     put("type", "shadowsocks")
@@ -631,13 +909,15 @@ object SubscriptionConverter {
 
             "vmess" -> {
                 val uuid = map.str("uuid").ifBlank { return null }
+                val rawCipher = map.str("cipher").lowercase()
+                val security = if (rawCipher in VALID_VMESS_SECURITIES) rawCipher else "auto"
                 JSONObject().apply {
                     put("type", "vmess")
                     put("tag", tag)
                     put("server", server)
                     put("server_port", port)
                     put("uuid", uuid)
-                    put("security", map.str("cipher").ifBlank { "auto" })
+                    put("security", security)
                     put("alter_id", map.intVal("alterid", "alter-id", default = 0))
                     attachClashTlsAndTransport(this, map, defaultTls = false)
                 }
@@ -677,11 +957,33 @@ object SubscriptionConverter {
                     put("server", server)
                     put("server_port", port)
                     put("password", password)
-                    val obfsType = map.str("obfs")
+                    val obfsType = map.str("obfs").lowercase()
                     val obfsPwd = map.str("obfs-password")
-                    if (obfsType.isNotBlank()) {
-                        put("obfs", JSONObject().put("type", obfsType).put("password", obfsPwd))
+                    if (obfsType == "salamander" && obfsPwd.isNotBlank()) {
+                        put("obfs", JSONObject().put("type", "salamander").put("password", obfsPwd))
                     }
+                    put(
+                        "tls",
+                        JSONObject().apply {
+                            put("enabled", true)
+                            val sni = map.str("sni", "servername")
+                            if (sni.isNotBlank()) put("server_name", sni)
+                            if (map.boolVal("skip-cert-verify")) put("insecure", true)
+                        }
+                    )
+                }
+            }
+
+            "tuic" -> {
+                val uuid = map.str("uuid").ifBlank { return null }
+                val password = map.str("password")
+                JSONObject().apply {
+                    put("type", "tuic")
+                    put("tag", tag)
+                    put("server", server)
+                    put("server_port", port)
+                    put("uuid", uuid)
+                    if (password.isNotBlank()) put("password", password)
                     put(
                         "tls",
                         JSONObject().apply {
@@ -736,16 +1038,20 @@ object SubscriptionConverter {
                 val sni = map.str("servername", "sni")
                 if (sni.isNotBlank()) put("server_name", sni)
                 if (map.boolVal("skip-cert-verify")) put("insecure", true)
-                val fp = map.str("client-fingerprint")
+                val realityPubKey = realityOpts.str("public-key")
+                val hasValidReality = realityPubKey.isNotBlank()
+                val fp = map.str("client-fingerprint").ifBlank {
+                    if (hasValidReality) "chrome" else ""
+                }
                 if (fp.isNotBlank()) {
                     put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
                 }
-                if (realityOpts.isNotEmpty()) {
+                if (hasValidReality) {
                     put(
                         "reality",
                         JSONObject().apply {
                             put("enabled", true)
-                            put("public_key", realityOpts.str("public-key"))
+                            put("public_key", realityPubKey)
                             val sid = realityOpts.str("short-id")
                             if (sid.isNotBlank()) put("short_id", sid)
                         }
@@ -759,7 +1065,7 @@ object SubscriptionConverter {
             "ws" -> {
                 val wsOpts = map.subMap("ws-opts")
                 val headers = wsOpts.subMap("headers")
-                val host = headers.str("host")
+                val host = headers.str("host").ifBlank { wsOpts.str("host") }
                 outbound.put(
                     "transport",
                     JSONObject().apply {
@@ -774,13 +1080,16 @@ object SubscriptionConverter {
 
             "grpc" -> {
                 val grpcOpts = map.subMap("grpc-opts")
-                outbound.put(
-                    "transport",
-                    JSONObject().apply {
-                        put("type", "grpc")
-                        put("service_name", grpcOpts.str("grpc-service-name", "service-name"))
-                    }
-                )
+                val serviceName = grpcOpts.str("grpc-service-name", "service-name")
+                if (serviceName.isNotBlank()) {
+                    outbound.put(
+                        "transport",
+                        JSONObject().apply {
+                            put("type", "grpc")
+                            put("service_name", serviceName)
+                        }
+                    )
+                }
             }
         }
     }
@@ -831,21 +1140,27 @@ object SubscriptionConverter {
         return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
     }
 
+    /**
+     * 仅做百分号解码，不把 '+' 当作空格（分享链接 fragment / query 中 '+' 常是字面量）。
+     */
+    private fun decodePercentComponent(raw: String): String {
+        return runCatching {
+            URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+        }.getOrDefault(raw)
+    }
+
     private fun parseQueryParams(query: String?): Map<String, String> {
         if (query.isNullOrBlank()) return emptyMap()
         return query.split("&").mapNotNull { pair ->
             val kv = pair.split("=", limit = 2)
             if (kv[0].isBlank()) null
-            else kv[0].lowercase() to runCatching {
-                URLDecoder.decode(kv.getOrElse(1) { "" }, "UTF-8")
-            }.getOrDefault(kv.getOrElse(1) { "" })
+            else kv[0].lowercase() to decodePercentComponent(kv.getOrElse(1) { "" })
         }.toMap()
     }
 
     private fun decodeFragment(fragment: String?, fallback: String): String {
         if (fragment.isNullOrBlank()) return fallback
-        return runCatching { URLDecoder.decode(fragment, "UTF-8") }
-            .getOrDefault(fragment)
+        return decodePercentComponent(fragment)
             .trim()
             .ifBlank { fallback }
     }
@@ -920,8 +1235,11 @@ object SubscriptionConverter {
                         if (params["allowinsecure"] == "1" || params["insecure"] == "1") {
                             put("insecure", true)
                         }
-                        params["fp"]?.takeIf { it.isNotBlank() }?.let {
-                            put("utls", JSONObject().put("enabled", true).put("fingerprint", it))
+                        val fp = params["fp"].orEmpty().ifBlank {
+                            if (security == "reality") "chrome" else ""
+                        }
+                        if (fp.isNotBlank()) {
+                            put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
                         }
                         if (security == "reality") {
                             put(
@@ -973,7 +1291,8 @@ object SubscriptionConverter {
             put("tag", tag)
             put("server", host)
             put("server_port", port)
-            put("password", URLDecoder.decode(password, "UTF-8"))
+            // URI.userInfo 已完成百分号解码，不能再次 URLDecoder（否则 '+' 会被错误转成空格）
+            put("password", password)
             put(
                 "tls",
                 JSONObject().apply {
@@ -1006,18 +1325,18 @@ object SubscriptionConverter {
 
         val (userInfo, hostPort) = if (mainPart.contains("@")) {
             val left = mainPart.substringBefore("@")
-            val decodedLeft = if (left.contains(":")) left else decodeBase64Flexible(left)
+            val decodedLeft = if (left.contains(":")) decodePercentComponent(left) else decodeBase64Flexible(left)
             decodedLeft to mainPart.substringAfter("@")
         } else {
             val decoded = decodeBase64Flexible(mainPart)
             decoded.substringBefore("@") to decoded.substringAfter("@")
         }
 
-        val method = userInfo.substringBefore(":")
+        val method = userInfo.substringBefore(":").lowercase()
         val password = userInfo.substringAfter(":", "")
         val host = hostPort.substringBeforeLast(":").removePrefix("[").removeSuffix("]")
         val port = hostPort.substringAfterLast(":").toIntOrNull() ?: return null
-        if (method.isBlank() || host.isBlank() || port <= 0) return null
+        if (method !in VALID_SS_METHODS || host.isBlank() || port !in 1..65535) return null
 
         val tag = decodeFragment(fragment, "$host:$port")
         return JSONObject().apply {
@@ -1046,7 +1365,8 @@ object SubscriptionConverter {
             put("tag", tag)
             put("server", host)
             put("server_port", port)
-            put("password", URLDecoder.decode(password, "UTF-8"))
+            // URI.userInfo 已完成百分号解码，避免二次解码破坏含 '+' 的密码
+            put("password", password)
             params["obfs"]?.takeIf { it.isNotBlank() }?.let { obfs ->
                 put("obfs", JSONObject().put("type", obfs).put("password", params["obfs-password"].orEmpty()))
             }

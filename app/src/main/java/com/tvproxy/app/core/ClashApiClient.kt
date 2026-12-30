@@ -179,6 +179,27 @@ open class ClashApiClient(
         }
 
     /**
+     * REST PATCH `/configs`：热切换出站路由模式（rule / global / direct），无需重启 VPN。
+     */
+    override suspend fun setOutboundMode(mode: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().put("mode", mode.lowercase()).toString()
+                val request = Request.Builder()
+                    .url("$baseHttpUrl/configs")
+                    .withAuthHeader()
+                    .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                httpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("PATCH /configs mode=$mode failed: HTTP ${resp.code}")
+                    }
+                }
+            }
+        }
+
+    /**
      * REST GET `/proxies/{name}/delay`：单节点延迟测速，超时或不可达返回 null。
      */
     override suspend fun testProxyDelay(

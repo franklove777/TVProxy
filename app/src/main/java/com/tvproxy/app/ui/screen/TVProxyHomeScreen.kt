@@ -55,8 +55,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
+import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyNode
-import com.tvproxy.app.model.SplitTunnelMode
+import com.tvproxy.app.model.SubscriptionProfile
 import com.tvproxy.app.model.TVProxyUiState
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.ui.components.FocusableTvCard
@@ -100,7 +101,7 @@ enum class DashboardModuleType(
         id = "active_profile",
         title = "当前订阅",
         subtitle = "订阅档案、流量与节点数",
-        defaultEnabled = false
+        defaultEnabled = true
     ),
     CONNECTION_STATS(
         id = "connection_stats",
@@ -187,11 +188,14 @@ fun TVProxyHomeScreen(
     onSelectNode: (ProxyNode) -> Unit,
     onTestAllDelays: () -> Unit,
     onOpenQrDialog: () -> Unit,
-    onDismissQrDialog: () -> Unit
+    onDismissQrDialog: () -> Unit,
+    onCycleOutboundMode: () -> Unit = {},
+    onSelectProfile: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     var moduleConfigs by remember { mutableStateOf(DashboardLayoutStorage.load(context)) }
     var isDashboardConfigVisible by remember { mutableStateOf(false) }
+    var isProfileDialogVisible by remember { mutableStateOf(false) }
 
     val masterSwitchFocusRequester = remember { FocusRequester() }
     val testDelayFocusRequester = remember { FocusRequester() }
@@ -238,10 +242,25 @@ fun TVProxyHomeScreen(
         if (uiState.isQrDialogVisible) {
             wasQrDialogOpen = true
             isDashboardConfigVisible = false
+            isProfileDialogVisible = false
         } else if (wasQrDialogOpen) {
             wasQrDialogOpen = false
             delay(50)
             runCatching { masterSwitchFocusRequester.requestFocus() }
+        }
+    }
+
+    // 4. 订阅切换弹窗关闭后恢复焦点至主控开关
+    var wasProfileDialogOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(isProfileDialogVisible) {
+        if (isProfileDialogVisible) {
+            wasProfileDialogOpen = true
+        } else if (wasProfileDialogOpen) {
+            wasProfileDialogOpen = false
+            if (!uiState.isQrDialogVisible) {
+                delay(50)
+                runCatching { masterSwitchFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -279,6 +298,10 @@ fun TVProxyHomeScreen(
                 firstNodeFocusRequester = if (uiState.nodes.isNotEmpty()) firstNodeFocusRequester else null,
                 onOpenQrDialog = onOpenQrDialog,
                 onTestAllDelays = onTestAllDelays,
+                onCycleOutboundMode = onCycleOutboundMode,
+                onOpenProfileSwitcher = {
+                    if (uiState.profiles.isEmpty()) onOpenQrDialog() else isProfileDialogVisible = true
+                },
                 onToggleTheme = { TVProxyColors.toggleMode(context) },
                 onOpenDashboardConfig = { isDashboardConfigVisible = true }
             )
@@ -312,6 +335,7 @@ fun TVProxyHomeScreen(
                     firstNodeFocusRequester = firstNodeFocusRequester,
                     masterSwitchFocusRequester = masterSwitchFocusRequester,
                     topFocusRequester = gridTopFocusTarget,
+                    activeProfileName = uiState.activeProfileName,
                     onSelectNode = onSelectNode,
                     modifier = Modifier.weight(1f)
                 )
@@ -323,7 +347,25 @@ fun TVProxyHomeScreen(
                 lanServerUrl = uiState.lanServerUrl,
                 splitTunnelConfig = uiState.splitTunnelConfig,
                 installedAppCount = uiState.installedApps.size,
+                activeProfileName = uiState.activeProfileName,
+                syncedNodeCount = uiState.nodes.size,
                 onDismiss = onDismissQrDialog
+            )
+        }
+
+        if (isProfileDialogVisible) {
+            ProfileSwitchDialog(
+                profiles = uiState.profiles,
+                activeProfileId = uiState.activeProfileId,
+                onSelectProfile = { profileId ->
+                    onSelectProfile(profileId)
+                    isProfileDialogVisible = false
+                },
+                onOpenQrImport = {
+                    isProfileDialogVisible = false
+                    onOpenQrDialog()
+                },
+                onDismiss = { isProfileDialogVisible = false }
             )
         }
 
@@ -377,6 +419,8 @@ private fun ModularDashboardStrip(
     firstNodeFocusRequester: FocusRequester?,
     onOpenQrDialog: () -> Unit,
     onTestAllDelays: () -> Unit,
+    onCycleOutboundMode: () -> Unit,
+    onOpenProfileSwitcher: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenDashboardConfig: () -> Unit
 ) {
@@ -422,8 +466,8 @@ private fun ModularDashboardStrip(
                     uiState = uiState,
                     onClick = {
                         when (config.type) {
-                            DashboardModuleType.OPERATION_MODE,
-                            DashboardModuleType.ACTIVE_PROFILE -> onOpenQrDialog()
+                            DashboardModuleType.OPERATION_MODE -> onCycleOutboundMode()
+                            DashboardModuleType.ACTIVE_PROFILE -> onOpenProfileSwitcher()
                             DashboardModuleType.NODE_DELAY -> {
                                 if (uiState.vpnState == VpnState.RUNNING && !uiState.isTestingAllDelays) {
                                     onTestAllDelays()
@@ -601,26 +645,15 @@ private fun DashboardModuleCard(
         DashboardModuleType.OPERATION_MODE -> {
             icon = Icons.Rounded.Tune
             iconTint = TVProxyColors.AccentCyan
-            badgeText = when (uiState.vpnState) {
-                VpnState.RUNNING -> "运行中"
-                VpnState.STARTING -> "连接中"
-                VpnState.STOPPING -> "断开中"
-                VpnState.ERROR -> "异常"
-                VpnState.STOPPED -> "已停止"
+            badgeText = "OK 切换"
+            badgeColor = when (uiState.outboundMode) {
+                OutboundMode.RULE -> TVProxyColors.StatusGreen
+                OutboundMode.GLOBAL -> TVProxyColors.AccentCyan
+                OutboundMode.DIRECT -> TVProxyColors.StatusAmber
             }
-            badgeColor = when (uiState.vpnState) {
-                VpnState.RUNNING -> TVProxyColors.StatusGreen
-                VpnState.STARTING, VpnState.STOPPING -> TVProxyColors.StatusAmber
-                VpnState.ERROR -> TVProxyColors.StatusRed
-                VpnState.STOPPED -> TVProxyColors.TextSecondary
-            }
-            primaryValue = when (uiState.splitTunnelConfig.mode) {
-                SplitTunnelMode.GLOBAL -> "全局代理"
-                SplitTunnelMode.WHITELIST -> "白名单分流"
-                SplitTunnelMode.BLACKLIST -> "黑名单分流"
-            }
+            primaryValue = uiState.outboundMode.label
             primaryColor = TVProxyColors.TextPrimary
-            secondaryValue = "已选 ${uiState.splitTunnelConfig.packages.size} 应用 · OK 扫码调整"
+            secondaryValue = uiState.outboundMode.summary
         }
 
         DashboardModuleType.REALTIME_SPEED -> {
@@ -664,9 +697,9 @@ private fun DashboardModuleCard(
             primaryValue = uiState.activeProfileName
             primaryColor = TVProxyColors.TextPrimary
             secondaryValue = if (activeProfile != null && activeProfile.totalBytes > 0) {
-                "${formatBytes(activeProfile.usedBytes)} / ${formatBytes(activeProfile.totalBytes)}"
+                "${formatBytes(activeProfile.usedBytes)} / ${formatBytes(activeProfile.totalBytes)} · OK 切换"
             } else {
-                "共 ${activeProfile?.nodeCount ?: uiState.nodes.size} 节点 · OK 扫码管理"
+                "共 ${activeProfile?.nodeCount ?: uiState.nodes.size} 节点 · OK 切换"
             }
         }
 
@@ -1169,6 +1202,205 @@ private fun DashboardModuleConfigDialog(
                             text = "完成并返回主界面",
                             color = TVProxyColors.TextPrimary,
                             fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 电视端遥控器多订阅快速切换弹窗（对标 FlClash 配置页卡片）：
+ * 支持方向键上下选择订阅档案并按 OK 立即切换，底部提供扫码导入新订阅入口。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun ProfileSwitchDialog(
+    profiles: List<SubscriptionProfile>,
+    activeProfileId: String?,
+    onSelectProfile: (String) -> Unit,
+    onOpenQrImport: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val visibleProfiles = remember(profiles) { profiles.take(6) }
+    val itemRequesters = remember(visibleProfiles.size) { List(visibleProfiles.size) { FocusRequester() } }
+    val importFocusRequester = remember { FocusRequester() }
+    val closeFocusRequester = remember { FocusRequester() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        LaunchedEffect(Unit) {
+            val target = itemRequesters.firstOrNull() ?: importFocusRequester
+            runCatching { target.requestFocus() }
+        }
+
+        Column(
+            modifier = Modifier
+                .width(680.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(TVProxyColors.SurfaceElevated)
+                .border(2.dp, TVProxyColors.FocusBorder, RoundedCornerShape(22.dp))
+                .padding(24.dp)
+        ) {
+            Text(
+                text = "切换订阅配置",
+                color = TVProxyColors.TextPrimary,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = "方向键选择已同步的订阅，按 OK 立即切换并热重载代理",
+                color = TVProxyColors.TextSecondary,
+                fontSize = 13.sp
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                visibleProfiles.forEachIndexed { idx, profile ->
+                    val isActive = profile.id == activeProfileId
+                    val metaText = if (profile.totalBytes > 0) {
+                        "${formatBytes(profile.usedBytes)} / ${formatBytes(profile.totalBytes)} · ${profile.nodeCount} 节点"
+                    } else {
+                        "共 ${profile.nodeCount} 个节点"
+                    }
+
+                    FocusableTvCard(
+                        onClick = { onSelectProfile(profile.id) },
+                        isActive = isActive,
+                        cornerRadius = 14.dp,
+                        focusedBorderWidth = TVProxyFocusTokens.CompactFocusBorderWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp)
+                            .focusRequester(itemRequesters[idx])
+                            .focusProperties {
+                                left = FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                                up = if (idx > 0) itemRequesters[idx - 1] else FocusRequester.Cancel
+                                down = if (idx < visibleProfiles.lastIndex) {
+                                    itemRequesters[idx + 1]
+                                } else {
+                                    importFocusRequester
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cloud,
+                                    contentDescription = profile.name,
+                                    tint = if (isActive) TVProxyColors.StatusGreen else TVProxyColors.AccentCyan,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = profile.name,
+                                        color = TVProxyColors.TextPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = metaText,
+                                        color = TVProxyColors.TextSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isActive) TVProxyColors.StatusGreen.copy(alpha = 0.16f)
+                                        else TVProxyColors.PillBackground
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (isActive) "当前生效" else "按 OK 切换",
+                                    color = if (isActive) TVProxyColors.StatusGreen else TVProxyColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                FocusableTvCard(
+                    onClick = onOpenQrImport,
+                    cornerRadius = 12.dp,
+                    focusedBorderWidth = TVProxyFocusTokens.CompactFocusBorderWidth,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .focusRequester(importFocusRequester)
+                        .focusProperties {
+                            left = FocusRequester.Cancel
+                            right = closeFocusRequester
+                            up = itemRequesters.lastOrNull() ?: FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
+                ) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "手机扫码导入 / 管理订阅",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                FocusableTvCard(
+                    onClick = onDismiss,
+                    cornerRadius = 12.dp,
+                    focusedBorderColor = TVProxyColors.FocusBorderWhite,
+                    focusedBorderWidth = TVProxyFocusTokens.FocusBorderWidth,
+                    modifier = Modifier
+                        .width(150.dp)
+                        .fillMaxHeight()
+                        .focusRequester(closeFocusRequester)
+                        .focusProperties {
+                            left = importFocusRequester
+                            right = FocusRequester.Cancel
+                            up = itemRequesters.lastOrNull() ?: FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
+                ) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "返回",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }

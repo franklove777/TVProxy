@@ -140,26 +140,40 @@ fun MasterControlPanel(
                             VpnState.ERROR -> "启动异常"
                             VpnState.STOPPED -> "点击开启代理"
                         },
-                        color = TVProxyColors.TextPrimary,
+                        color = if (uiState.vpnState == VpnState.ERROR) {
+                            TVProxyColors.StatusRed
+                        } else {
+                            TVProxyColors.TextPrimary
+                        },
                         fontSize = 23.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "当前订阅：${uiState.activeProfileName} · ${uiState.selectedNodeName}",
-                        color = TVProxyColors.TextSecondary,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "分流策略：${uiState.splitTunnelConfig.mode.label} (${uiState.splitTunnelConfig.packages.size} 应用)",
-                        color = TVProxyColors.AccentCyan,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (uiState.vpnState == VpnState.ERROR) {
+                        Text(
+                            text = uiState.statusMessage,
+                            color = TVProxyColors.StatusRed,
+                            fontSize = 12.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = "当前订阅：${uiState.activeProfileName} · ${uiState.selectedNodeName}",
+                            color = TVProxyColors.TextSecondary,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "${uiState.outboundMode.label} · ${uiState.splitTunnelConfig.mode.label}",
+                            color = TVProxyColors.AccentCyan,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

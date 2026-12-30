@@ -46,7 +46,9 @@ fun QrConfigDialog(
     lanServerUrl: String,
     splitTunnelConfig: SplitTunnelConfig,
     installedAppCount: Int,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    activeProfileName: String = "默认配置",
+    syncedNodeCount: Int = 0
 ) {
     val closeButtonFocusRequester = remember { FocusRequester() }
     val qrBitmap = remember(lanServerUrl) {
@@ -128,6 +130,16 @@ fun QrConfigDialog(
                     )
                 }
 
+                Text(
+                    text = if (syncedNodeCount > 0) {
+                        "已同步订阅：$activeProfileName（共 $syncedNodeCount 个节点）"
+                    } else {
+                        "当前订阅：$activeProfileName（等待手机导入节点）"
+                    },
+                    color = if (syncedNodeCount > 0) TVProxyColors.StatusGreen else TVProxyColors.TextSecondary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
                 Text(
                     text = "当前分流：${splitTunnelConfig.mode.label}",
                     color = TVProxyColors.AccentCyan,

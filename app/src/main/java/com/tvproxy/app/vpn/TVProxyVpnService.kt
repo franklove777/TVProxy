@@ -107,8 +107,14 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
             ACTION_STOP -> {
                 serviceScope.launch { stopTunnelInternal(stopSelfAfter = true) }
             }
+
+            null -> {
+                // 系统异常拉起（无 ACTION）时不保持空壳前台服务
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -118,8 +124,12 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
     }
 
     override fun onDestroy() {
-        serviceScope.launch { stopTunnelInternal(stopSelfAfter = false) }
+        // 先取消协程再同步释放内核与 TUN fd，避免异步 stop 被 cancel 掉造成泄漏
         serviceScope.cancel()
+        closeResourcesSafely()
+        if (VpnStateHolder.state.value != VpnState.STOPPED) {
+            VpnStateHolder.update(VpnState.STOPPED, "代理已停止")
+        }
         super.onDestroy()
     }
 
@@ -138,8 +148,8 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
                 val effectiveConfig = configRepository.getEffectiveConfig()
                 kernelController.start(effectiveConfig)
 
-                val splitConfig = configRepository.splitTunnelConfig.value
-                val summary = "${kernelController.coreName} 运行中 · ${splitConfig.mode.label}"
+                val outboundMode = configRepository.outboundMode.value
+                val summary = "${kernelController.coreName} 运行中 · ${outboundMode.label}"
                 VpnStateHolder.update(VpnState.RUNNING, summary)
                 updateForegroundNotification("TVProxy 已连接", summary)
                 Log.i(TAG, "${kernelController.coreName} VPN started successfully")
