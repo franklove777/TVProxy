@@ -1,0 +1,90 @@
+package com.tvproxy.app.model
+
+/**
+ * VPN 代理服务运行状态
+ */
+enum class VpnState {
+    STOPPED,
+    STARTING,
+    RUNNING,
+    STOPPING,
+    ERROR
+}
+
+/**
+ * 分应用分流模式（对应 Android VpnService.Builder 的白名单 / 黑名单能力）
+ */
+enum class SplitTunnelMode(val label: String) {
+    /** 全局模式：仅排除 TVProxy 自身防回环，其余应用全部走代理 */
+    GLOBAL("全局代理"),
+
+    /** 白名单模式：仅名单内的应用走代理（addAllowedApplication） */
+    WHITELIST("白名单（仅所选走代理）"),
+
+    /** 黑名单模式：名单内的应用绕过代理直连（addDisallowedApplication） */
+    BLACKLIST("黑名单（绕过所选直连）")
+}
+
+/**
+ * 分流配置模型
+ */
+data class SplitTunnelConfig(
+    val mode: SplitTunnelMode = SplitTunnelMode.GLOBAL,
+    val packages: Set<String> = emptySet()
+)
+
+/**
+ * TV 上扫描到的非系统应用信息
+ */
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String
+)
+
+/**
+ * 代理节点信息（来自 sing-box Clash API /proxies 及 /delay）
+ */
+data class ProxyNode(
+    val name: String,
+    val type: String,
+    val delayMs: Int? = null,
+    val isSelected: Boolean = false,
+    val isTesting: Boolean = false
+)
+
+/**
+ * 实时网速数据（来自 ws://127.0.0.1:9090/traffic）
+ */
+data class TrafficStats(
+    val uploadBytesPerSec: Long = 0L,
+    val downloadBytesPerSec: Long = 0L
+)
+
+/**
+ * 活跃连接与累计流量（来自 ws://127.0.0.1:9090/connections）
+ */
+data class ConnectionSummary(
+    val activeConnections: Int = 0,
+    val uploadTotalBytes: Long = 0L,
+    val downloadTotalBytes: Long = 0L
+)
+
+/**
+ * 顶部状态栏与主屏幕聚合 UI 状态
+ */
+data class TVProxyUiState(
+    val vpnState: VpnState = VpnState.STOPPED,
+    val statusMessage: String = "代理未启动",
+    val activeGroupName: String = "PROXY",
+    val selectedNodeName: String = "未选择",
+    val nodes: List<ProxyNode> = emptyList(),
+    val traffic: TrafficStats = TrafficStats(),
+    val connections: ConnectionSummary = ConnectionSummary(),
+    val splitTunnelConfig: SplitTunnelConfig = SplitTunnelConfig(),
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val lanServerUrl: String = "",
+    val isApiReachable: Boolean = false,
+    val isTestingAllDelays: Boolean = false,
+    val isQrDialogVisible: Boolean = false,
+    val lastConfigUpdatedAt: Long = 0L
+)

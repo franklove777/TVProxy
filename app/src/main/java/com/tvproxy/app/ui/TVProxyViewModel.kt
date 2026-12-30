@@ -1,0 +1,265 @@
+package com.tvproxy.app.ui
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.tvproxy.app.TVProxyApplication
+import com.tvproxy.app.core.SingBoxApiClient
+import com.tvproxy.app.model.ConnectionSummary
+import com.tvproxy.app.model.ProxyNode
+import com.tvproxy.app.model.TVProxyUiState
+import com.tvproxy.app.model.TrafficStats
+import com.tvproxy.app.model.VpnState
+import com.tvproxy.app.server.LanConfigServer
+import com.tvproxy.app.server.QrCodeGenerator
+import com.tvproxy.app.vpn.TVProxyVpnService
+import com.tvproxy.app.vpn.VpnStateHolder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * TVProxy 主界面 ViewModel：
+ * 1. 启动时扫描 TV 非系统应用列表，并拉起本地 NanoHTTPD 局域网配置服务。
+ * 2. 观察 [VpnStateHolder] 状态；VPN 运行时自动连接 `127.0.0.1:9090` REST + WebSocket。
+ * 3. 协调节点切换、并发测速、二维码弹窗显隐与配置热重载。
+ */
+class TVProxyViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as TVProxyApplication
+    private val configRepository = app.configRepository
+    private val appsScanner = app.installedAppsScanner
+
+    private val apiClient = SingBoxApiClient(
+        secretProvider = { configRepository.getClashApiSecret() }
+    )
+
+    private val _uiState = MutableStateFlow(
+        TVProxyUiState(
+            splitTunnelConfig = configRepository.splitTunnelConfig.value,
+            lanServerUrl = "http://${QrCodeGenerator.getLanIpv4Address()}:${LanConfigServer.DEFAULT_PORT}"
+        )
+    )
+    val uiState: StateFlow<TVProxyUiState> = _uiState.asStateFlow()
+
+    private var lanServer: LanConfigServer? = null
+    private var telemetryJob: Job? = null
+
+    init {
+        scanInstalledAppsOnStartup()
+        startLanConfigServer()
+        observeCoreAndConfigStates()
+    }
+
+    /**
+     * App 启动时自动读取已安装的非系统应用列表，用于局域网手机端勾选分流名单。
+     */
+    private fun scanInstalledAppsOnStartup() {
+        viewModelScope.launch {
+            val apps = appsScanner.scanNonSystemApps()
+            _uiState.update { it.copy(installedApps = apps) }
+            Log.i(TAG, "Scanned ${apps.size} non-system apps on startup")
+        }
+    }
+
+    private fun startLanConfigServer() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val server = LanConfigServer(
+                    port = LanConfigServer.DEFAULT_PORT,
+                    configRepository = configRepository,
+                    installedAppsProvider = { _uiState.value.installedApps },
+                    onConfigUpdated = {
+                        TVProxyVpnService.reloadIfRunning(app)
+                    },
+                    onSplitTunnelUpdated = {
+                        TVProxyVpnService.reloadIfRunning(app)
+                    }
+                )
+                server.start()
+                lanServer = server
+                val ip = QrCodeGenerator.getLanIpv4Address()
+                _uiState.update {
+                    it.copy(lanServerUrl = "http://$ip:${LanConfigServer.DEFAULT_PORT}")
+                }
+                Log.i(TAG, "LanConfigServer started on http://$ip:${LanConfigServer.DEFAULT_PORT}")
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to start LanConfigServer", err)
+            }
+        }
+    }
+
+    private fun observeCoreAndConfigStates() {
+        viewModelScope.launch {
+            combine(
+                VpnStateHolder.state,
+                VpnStateHolder.message,
+                configRepository.splitTunnelConfig,
+                configRepository.configUpdatedAt
+            ) { vpnState, message, splitConfig, updatedAt ->
+                QuadState(vpnState, message, splitConfig, updatedAt)
+            }.collect { (vpnState, message, splitConfig, updatedAt) ->
+                _uiState.update {
+                    it.copy(
+                        vpnState = vpnState,
+                        statusMessage = message,
+                        splitTunnelConfig = splitConfig,
+                        lastConfigUpdatedAt = updatedAt
+                    )
+                }
+                if (vpnState == VpnState.RUNNING) {
+                    startKernelTelemetry()
+                } else {
+                    stopKernelTelemetry()
+                }
+            }
+        }
+    }
+
+    /**
+     * 启动本地 127.0.0.1:9090 REST 轮询 + `/traffic` & `/connections` WebSocket 实时订阅。
+     */
+    private fun startKernelTelemetry() {
+        if (telemetryJob?.isActive == true) return
+        telemetryJob = viewModelScope.launch {
+            launch {
+                apiClient.pollProxySnapshot(intervalMs = 5_000L).collect { result ->
+                    result.onSuccess { snapshot ->
+                        _uiState.update { current ->
+                            // 保留正在测速状态和刚测出的延迟
+                            val delayMap = current.nodes.associateBy({ it.name }, { it.delayMs })
+                            val mergedNodes = snapshot.nodes.map { node ->
+                                node.copy(delayMs = node.delayMs ?: delayMap[node.name])
+                            }
+                            current.copy(
+                                isApiReachable = true,
+                                activeGroupName = snapshot.groupName,
+                                selectedNodeName = snapshot.selectedNode,
+                                nodes = mergedNodes
+                            )
+                        }
+                    }.onFailure {
+                        _uiState.update { it.copy(isApiReachable = false) }
+                    }
+                }
+            }
+
+            launch {
+                apiClient.observeTrafficStream().collect { traffic ->
+                    _uiState.update { it.copy(traffic = traffic, isApiReachable = true) }
+                }
+            }
+
+            launch {
+                apiClient.observeConnectionsStream().collect { summary ->
+                    _uiState.update { it.copy(connections = summary, isApiReachable = true) }
+                }
+            }
+        }
+    }
+
+    private fun stopKernelTelemetry() {
+        telemetryJob?.cancel()
+        telemetryJob = null
+        _uiState.update {
+            it.copy(
+                isApiReachable = false,
+                traffic = TrafficStats(),
+                connections = ConnectionSummary()
+            )
+        }
+    }
+
+    fun selectNode(node: ProxyNode) {
+        val group = _uiState.value.activeGroupName
+        viewModelScope.launch {
+            apiClient.selectProxyNode(group, node.name).onSuccess {
+                _uiState.update { state ->
+                    state.copy(
+                        selectedNodeName = node.name,
+                        nodes = state.nodes.map { it.copy(isSelected = it.name == node.name) }
+                    )
+                }
+            }
+        }
+    }
+
+    fun testAllNodesDelay() {
+        val currentNodes = _uiState.value.nodes
+        if (currentNodes.isEmpty() || _uiState.value.isTestingAllDelays) return
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    isTestingAllDelays = true,
+                    nodes = state.nodes.map { it.copy(isTesting = true) }
+                )
+            }
+
+            val updatedDelays: Map<String, Int?> = coroutineScope {
+                currentNodes.map { node ->
+                    async(Dispatchers.IO) {
+                        node.name to apiClient.testProxyDelay(node.name)
+                    }
+                }.awaitAll().toMap()
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    isTestingAllDelays = false,
+                    nodes = state.nodes.map { node ->
+                        node.copy(
+                            delayMs = updatedDelays[node.name],
+                            isTesting = false
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun openQrDialog() {
+        val ip = QrCodeGenerator.getLanIpv4Address()
+        _uiState.update {
+            it.copy(
+                lanServerUrl = "http://$ip:${LanConfigServer.DEFAULT_PORT}",
+                isQrDialogVisible = true
+            )
+        }
+    }
+
+    fun dismissQrDialog() {
+        _uiState.update { it.copy(isQrDialogVisible = false) }
+    }
+
+    fun onVpnPermissionDenied() {
+        VpnStateHolder.update(VpnState.STOPPED, "已取消 VPN 授权")
+    }
+
+    override fun onCleared() {
+        stopKernelTelemetry()
+        runCatching { lanServer?.stop() }
+        lanServer = null
+        super.onCleared()
+    }
+
+    private data class QuadState(
+        val vpnState: VpnState,
+        val message: String,
+        val splitConfig: com.tvproxy.app.model.SplitTunnelConfig,
+        val updatedAt: Long
+    )
+
+    companion object {
+        private const val TAG = "TVProxyViewModel"
+    }
+}

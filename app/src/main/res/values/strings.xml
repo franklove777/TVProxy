@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TVProxy</string>
+    <string name="vpn_notification_channel_name">TVProxy 代理保活服务</string>
+    <string name="vpn_notification_channel_desc">用于保持 sing-box TUN 代理在后台稳定运行</string>
+</resources>

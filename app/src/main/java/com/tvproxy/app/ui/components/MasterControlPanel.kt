@@ -1,0 +1,258 @@
+package com.tvproxy.app.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.tv.material3.Icon
+import androidx.tv.material3.Text
+import com.tvproxy.app.model.TVProxyUiState
+import com.tvproxy.app.model.VpnState
+import com.tvproxy.app.ui.theme.TVProxyColors
+
+/**
+ * 单屏三区布局 — 区域 2：左侧主控开关卡片 + 辅助操作卡片。
+ *
+ * 焦点路径锁定规则：
+ * - 主控开关：`left = Cancel`（左边界锁死）、`up = Cancel`（上边界锁死）、`down = 测速卡片`、`right = 右侧首节点（若存在）`。
+ * - 辅助按钮：`left = Cancel`（左边界锁死）、`right = 右侧首节点`；最底部卡片 `down = Cancel`。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun MasterControlPanel(
+    uiState: TVProxyUiState,
+    masterSwitchFocusRequester: FocusRequester,
+    testDelayFocusRequester: FocusRequester,
+    qrConfigFocusRequester: FocusRequester,
+    firstNodeFocusRequester: FocusRequester?,
+    onToggleVpn: () -> Unit,
+    onTestAllDelays: () -> Unit,
+    onOpenQrDialog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isRunning = uiState.vpnState == VpnState.RUNNING
+    val isBusy = uiState.vpnState == VpnState.STARTING || uiState.vpnState == VpnState.STOPPING
+    val rightTarget = firstNodeFocusRequester ?: FocusRequester.Cancel
+
+    Column(
+        modifier = modifier.fillMaxHeight(),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // 1. 主控开关大卡片（初始化及弹窗关闭后焦点默认锁死在此处，始终保持可聚焦防止切换状态时丢焦）
+        FocusableTvCard(
+            onClick = { if (!isBusy) onToggleVpn() },
+            enabled = true,
+            isActive = isRunning,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1.35f)
+                .focusRequester(masterSwitchFocusRequester)
+                .focusProperties {
+                    left = FocusRequester.Cancel
+                    up = FocusRequester.Cancel
+                    down = testDelayFocusRequester
+                    right = rightTarget
+                }
+        ) { isFocused ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isRunning) TVProxyColors.StatusGreen.copy(alpha = 0.22f)
+                                else TVProxyColors.AccentCyan.copy(alpha = 0.16f)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = "主控开关",
+                            tint = if (isRunning) TVProxyColors.StatusGreen else TVProxyColors.AccentCyan,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (isFocused) Color.White.copy(alpha = 0.16f)
+                                else Color.White.copy(alpha = 0.06f)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (isRunning) "按 OK 断开" else "按 OK 启动",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                Column {
+                    Text(
+                        text = when (uiState.vpnState) {
+                            VpnState.RUNNING -> "代理已开启"
+                            VpnState.STARTING -> "正在连接..."
+                            VpnState.STOPPING -> "正在断开..."
+                            VpnState.ERROR -> "启动异常"
+                            VpnState.STOPPED -> "点击开启代理"
+                        },
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "当前节点：${uiState.selectedNodeName}",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "分流策略：${uiState.splitTunnelConfig.mode.label} (${uiState.splitTunnelConfig.packages.size} 应用)",
+                        color = TVProxyColors.AccentCyan,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // 2. 一键测速卡片（始终保持可聚焦，避免未连 VPN 时左侧上下焦点断链）
+        FocusableTvCard(
+            onClick = {
+                if (isRunning && !uiState.isTestingAllDelays) {
+                    onTestAllDelays()
+                }
+            },
+            enabled = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(84.dp)
+                .focusRequester(testDelayFocusRequester)
+                .focusProperties {
+                    left = FocusRequester.Cancel
+                    up = masterSwitchFocusRequester
+                    down = qrConfigFocusRequester
+                    right = rightTarget
+                }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Speed,
+                    contentDescription = "节点测速",
+                    tint = TVProxyColors.AccentCyan,
+                    modifier = Modifier.size(28.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = if (uiState.isTestingAllDelays) "正在测速..." else "全部节点测速",
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isRunning) "通过 127.0.0.1:9090 并发测试延迟" else "开启代理后可用",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // 3. 手机扫码配置 & 应用分流入口卡片
+        FocusableTvCard(
+            onClick = onOpenQrDialog,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(92.dp)
+                .focusRequester(qrConfigFocusRequester)
+                .focusProperties {
+                    left = FocusRequester.Cancel
+                    up = testDelayFocusRequester
+                    down = FocusRequester.Cancel
+                    right = rightTarget
+                }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCode2,
+                    contentDescription = "扫码配置",
+                    tint = TVProxyColors.StatusAmber,
+                    modifier = Modifier.size(30.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = "手机扫码配置 / 分流",
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "已扫描 ${uiState.installedApps.size} 个非系统应用",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+    }
+}
