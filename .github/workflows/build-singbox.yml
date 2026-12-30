@@ -15,6 +15,9 @@ env:
   SINGBOX_VERSION: ${{ github.event.inputs.singbox_version || 'v1.12.25' }}
   GOMOBILE_VERSION: "v0.1.8"
 
+permissions:
+  contents: write
+
 jobs:
   build-singbox-debug:
     name: Assemble Sing-box Debug APK
@@ -96,3 +99,30 @@ jobs:
           name: tvproxy-singbox-debug-apk
           path: app/build/outputs/apk/singbox/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish ABI-split APKs to GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="singbox-latest"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          NOTES=$(printf 'Auto-built TVProxy (Sing-box %s) from commit `%s` at %s.\n\n- **TVProxy-singbox-arm64-v8a.apk**: 主流 64 位 Android TV / 投影仪（推荐，约 20 MB）\n- **TVProxy-singbox-armeabi-v7a.apk**: 老款 32 位电视 / 电视盒子（约 20 MB）\n' "${SINGBOX_VERSION}" "${SHORT_SHA}" "${BUILD_TIME}")
+
+          mkdir -p release-apks
+          cp -f app/build/outputs/apk/singbox/debug/*arm64-v8a*.apk release-apks/TVProxy-singbox-arm64-v8a.apk
+          cp -f app/build/outputs/apk/singbox/debug/*armeabi-v7a*.apk release-apks/TVProxy-singbox-armeabi-v7a.apk
+          ls -lh release-apks/
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "TVProxy Sing-box Latest (${SHORT_SHA})" --notes "${NOTES}" --prerelease
+            gh release upload "${TAG}" release-apks/*.apk --clobber
+          else
+            gh release create "${TAG}" release-apks/*.apk \
+              --title "TVProxy Sing-box Latest (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease \
+              --target "${GITHUB_SHA}"
+          fi
