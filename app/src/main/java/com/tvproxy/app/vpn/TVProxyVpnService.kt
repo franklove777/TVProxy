@@ -123,44 +123,48 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
         super.onDestroy()
     }
 
-    private suspend fun startTunnelInternal() = lifecycleMutex.withLock {
-        if (kernelController.isRunning()) {
-            Log.d(TAG, "${kernelController.coreName} kernel already running")
-            return
-        }
+    private suspend fun startTunnelInternal() {
+        lifecycleMutex.withLock {
+            if (kernelController.isRunning()) {
+                Log.d(TAG, "${kernelController.coreName} kernel already running")
+                return
+            }
 
-        VpnStateHolder.update(
-            VpnState.STARTING,
-            "正在初始化 TUN 网卡与 ${kernelController.coreName} 内核..."
-        )
-        runCatching {
-            val effectiveConfig = configRepository.getEffectiveConfig()
-            kernelController.start(effectiveConfig)
-
-            val splitConfig = configRepository.splitTunnelConfig.value
-            val summary = "${kernelController.coreName} 运行中 · ${splitConfig.mode.label}"
-            VpnStateHolder.update(VpnState.RUNNING, summary)
-            updateForegroundNotification("TVProxy 已连接", summary)
-            Log.i(TAG, "${kernelController.coreName} VPN started successfully")
-        }.onFailure { error ->
-            Log.e(TAG, "Failed to start ${kernelController.coreName} VPN", error)
-            closeResourcesSafely()
             VpnStateHolder.update(
-                VpnState.ERROR,
-                "启动失败: ${error.localizedMessage ?: "请检查 ${kernelController.coreName} 配置"}"
+                VpnState.STARTING,
+                "正在初始化 TUN 网卡与 ${kernelController.coreName} 内核..."
             )
-            stopForegroundCompat()
-            stopSelf()
+            runCatching {
+                val effectiveConfig = configRepository.getEffectiveConfig()
+                kernelController.start(effectiveConfig)
+
+                val splitConfig = configRepository.splitTunnelConfig.value
+                val summary = "${kernelController.coreName} 运行中 · ${splitConfig.mode.label}"
+                VpnStateHolder.update(VpnState.RUNNING, summary)
+                updateForegroundNotification("TVProxy 已连接", summary)
+                Log.i(TAG, "${kernelController.coreName} VPN started successfully")
+            }.onFailure { error ->
+                Log.e(TAG, "Failed to start ${kernelController.coreName} VPN", error)
+                closeResourcesSafely()
+                VpnStateHolder.update(
+                    VpnState.ERROR,
+                    "启动失败: ${error.localizedMessage ?: "请检查 ${kernelController.coreName} 配置"}"
+                )
+                stopForegroundCompat()
+                stopSelf()
+            }
         }
     }
 
-    private suspend fun stopTunnelInternal(stopSelfAfter: Boolean) = lifecycleMutex.withLock {
-        VpnStateHolder.update(VpnState.STOPPING, "正在断开代理...")
-        closeResourcesSafely()
-        VpnStateHolder.update(VpnState.STOPPED, "代理已停止")
-        if (stopSelfAfter) {
-            stopForegroundCompat()
-            stopSelf()
+    private suspend fun stopTunnelInternal(stopSelfAfter: Boolean) {
+        lifecycleMutex.withLock {
+            VpnStateHolder.update(VpnState.STOPPING, "正在断开代理...")
+            closeResourcesSafely()
+            VpnStateHolder.update(VpnState.STOPPED, "代理已停止")
+            if (stopSelfAfter) {
+                stopForegroundCompat()
+                stopSelf()
+            }
         }
     }
 
