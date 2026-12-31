@@ -6,7 +6,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
@@ -177,12 +176,6 @@ object TVProxyFocusTokens {
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TVProxyTheme(content: @Composable () -> Unit) {
-    val context = LocalContext.current
-    // 首次渲染时同步本地持久化的主题偏好
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        TVProxyColors.applyMode(TVProxyThemeStorage.load(context))
-    }
-
     val colorScheme = if (TVProxyColors.isDark) {
         darkColorScheme(
             primary = TVProxyColors.AccentCyan,

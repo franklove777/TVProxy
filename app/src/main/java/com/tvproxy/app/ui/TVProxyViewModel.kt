@@ -99,16 +99,11 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                 val server = LanConfigServer(
                     port = LanConfigServer.DEFAULT_PORT,
                     configRepository = configRepository,
-                    installedAppsProvider = {
-                        val cached = _uiState.value.installedApps
-                        if (cached.isNotEmpty()) {
-                            cached
-                        } else {
-                            // 若启动扫描尚未完成或为空，按需实时重新扫描
-                            kotlinx.coroutines.runBlocking {
-                                appsScanner.scanNonSystemApps().also { fresh ->
-                                    _uiState.update { it.copy(installedApps = fresh) }
-                                }
+                    installedAppsProvider = { _uiState.value.installedApps },
+                    onRefreshInstalledApps = {
+                        kotlinx.coroutines.runBlocking {
+                            appsScanner.scanNonSystemApps().also { fresh ->
+                                _uiState.update { it.copy(installedApps = fresh) }
                             }
                         }
                     },

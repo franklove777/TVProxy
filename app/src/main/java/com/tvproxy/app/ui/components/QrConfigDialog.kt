@@ -62,7 +62,7 @@ fun QrConfigDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         LaunchedEffect(Unit) {
-            closeButtonFocusRequester.requestFocus()
+            runCatching { closeButtonFocusRequester.requestFocus() }
         }
 
         Row(

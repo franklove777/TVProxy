@@ -28,6 +28,7 @@ class LanConfigServer(
     port: Int = DEFAULT_PORT,
     private val configRepository: ConfigRepository,
     private val installedAppsProvider: () -> List<InstalledAppInfo>,
+    private val onRefreshInstalledApps: () -> List<InstalledAppInfo> = installedAppsProvider,
     private val uiStateProvider: () -> TVProxyUiState = { TVProxyUiState() },
     private val onConfigUpdated: () -> Unit,
     private val onSplitTunnelUpdated: (SplitTunnelConfig) -> Unit,
@@ -59,7 +60,7 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/profiles/refresh" -> handleRefreshProfile(session)
                 method == Method.POST && uri == "/api/profiles/delete" -> handleDeleteProfile(session)
                 method == Method.POST && uri == "/api/qr/decode" -> handleDecodeQr(session)
-                method == Method.GET && uri == "/api/apps" -> handleGetApps()
+                method == Method.GET && uri == "/api/apps" -> handleGetApps(session)
                 method == Method.POST && uri == "/api/split-tunnel" -> handlePostSplitTunnel(session)
                 method == Method.POST && uri == "/api/outbound-mode" -> handlePostOutboundMode(session)
                 method == Method.GET && uri == "/api/nodes" -> handleGetNodes()
@@ -382,8 +383,10 @@ class LanConfigServer(
         )
     }
 
-    private fun handleGetApps(): Response {
-        val apps = installedAppsProvider()
+    private fun handleGetApps(session: IHTTPSession): Response {
+        val forceRefresh = session.parameters["refresh"]?.firstOrNull() == "1"
+        val cached = installedAppsProvider()
+        val apps = if (forceRefresh || cached.isEmpty()) onRefreshInstalledApps() else cached
         val split = configRepository.splitTunnelConfig.value
 
         val appsArray = JSONArray().apply {
@@ -1603,7 +1606,8 @@ class LanConfigServer(
 
                 async function loadApps(showFeedback) {
                   try {
-                    const appsResp = await (await fetch('/api/apps')).json();
+                    const url = showFeedback ? '/api/apps?refresh=1' : '/api/apps';
+                    const appsResp = await (await fetch(url)).json();
                     allApps = appsResp.apps || [];
                     selectedPkgs = new Set(appsResp.selectedPackages || []);
                     setMode(appsResp.mode || 'GLOBAL');
