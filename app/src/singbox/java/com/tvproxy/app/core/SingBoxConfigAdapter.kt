@@ -44,9 +44,8 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
         val clashApi = experimental.optJSONObject("clash_api") ?: JSONObject().also {
             experimental.put("clash_api", it)
         }
-        if (clashApi.optString("external_controller").isBlank()) {
-            clashApi.put("external_controller", ConfigRepository.CLASH_API_ADDRESS)
-        }
+        // 导入配置可能自带其他端口或非本地监听地址，统一强制指向本地 127.0.0.1:9090
+        clashApi.put("external_controller", ConfigRepository.CLASH_API_ADDRESS)
         return root.toString(2)
     }
 

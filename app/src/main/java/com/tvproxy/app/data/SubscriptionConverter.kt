@@ -257,9 +257,8 @@ object SubscriptionConverter {
             val typeByTag = mutableMapOf<String, String>()
             val allProxyTags = mutableListOf<String>()
 
-            var selectorGroupName = "PROXY"
-            var selectorDefault = ""
-            val selectorMembers = mutableListOf<String>()
+            // 记录所有 selector：tag -> (default, members)，稍后按主组优先级选择
+            val selectors = mutableListOf<Triple<String, String, List<String>>>()
 
             for (i in 0 until outbounds.length()) {
                 val obj = outbounds.optJSONObject(i) ?: continue
@@ -270,24 +269,37 @@ object SubscriptionConverter {
 
                 typeByTag[tag] = type.ifBlank { "Proxy" }
 
-                if (lowerType == "selector" && selectorMembers.isEmpty()) {
-                    selectorGroupName = tag
-                    selectorDefault = obj.optString("default").trim()
-                    val members = obj.optJSONArray("outbounds")
-                    if (members != null) {
-                        for (j in 0 until members.length()) {
-                            val memberTag = members.optString(j).trim()
-                            if (memberTag.isNotBlank() && !memberTag.equals("direct", ignoreCase = true) && !memberTag.equals("block", ignoreCase = true)) {
-                                selectorMembers.add(memberTag)
+                if (lowerType == "selector") {
+                    val members = mutableListOf<String>()
+                    val membersArray = obj.optJSONArray("outbounds")
+                    if (membersArray != null) {
+                        for (j in 0 until membersArray.length()) {
+                            val memberTag = membersArray.optString(j).trim()
+                            if (memberTag.isNotBlank() &&
+                                !memberTag.equals("direct", ignoreCase = true) &&
+                                !memberTag.equals("block", ignoreCase = true)
+                            ) {
+                                members.add(memberTag)
                             }
                         }
                     }
+                    selectors.add(Triple(tag, obj.optString("default").trim(), members))
                 } else if (lowerType !in nonNodeTypes) {
                     allProxyTags.add(tag)
                 }
             }
 
-            val orderedTags = if (selectorMembers.isNotEmpty()) selectorMembers else allProxyTags
+            // 与 ClashApiClient.findPrimarySelectorGroup 保持一致，优先常见主策略组名
+            val preferredGroupNames = listOf("PROXY", "Proxy", "select", "节点选择", "GLOBAL")
+            val primarySelector = preferredGroupNames.firstNotNullOfOrNull { name ->
+                selectors.firstOrNull { it.first == name && it.third.isNotEmpty() }
+            } ?: selectors.firstOrNull { it.third.isNotEmpty() } ?: selectors.firstOrNull()
+
+            val selectorGroupName = primarySelector?.first ?: "PROXY"
+            val selectorDefault = primarySelector?.second.orEmpty()
+            val selectorMembers = primarySelector?.third.orEmpty()
+
+            val orderedTags = (if (selectorMembers.isNotEmpty()) selectorMembers else allProxyTags).distinct()
             val effectiveSelected = when {
                 selectorDefault.isNotBlank() && selectorDefault in orderedTags -> selectorDefault
                 orderedTags.isNotEmpty() -> orderedTags.first()
@@ -426,9 +438,8 @@ object SubscriptionConverter {
         val clashApi = experimental.optJSONObject("clash_api") ?: JSONObject().also {
             experimental.put("clash_api", it)
         }
-        if (clashApi.optString("external_controller").isBlank()) {
-            clashApi.put("external_controller", ConfigRepository.CLASH_API_ADDRESS)
-        }
+        // 统一强制指向本地控制面地址，避免导入配置中的其他端口/监听地址导致控制层不可达
+        clashApi.put("external_controller", ConfigRepository.CLASH_API_ADDRESS)
         return root
     }
 
@@ -1180,7 +1191,9 @@ object SubscriptionConverter {
             put("server", server)
             put("server_port", port)
             put("uuid", uuid)
-            put("security", json.optString("scy").ifBlank { "auto" })
+            val security = json.optString("scy").trim().lowercase()
+                .takeIf { it in VALID_VMESS_SECURITIES } ?: "auto"
+            put("security", security)
             put("alter_id", json.optString("aid").toIntOrNull() ?: json.optInt("aid", 0))
 
             if (json.optString("tls").equals("tls", ignoreCase = true)) {
@@ -1367,7 +1380,7 @@ object SubscriptionConverter {
             put("server_port", port)
             // URI.userInfo 已完成百分号解码，避免二次解码破坏含 '+' 的密码
             put("password", password)
-            params["obfs"]?.takeIf { it.isNotBlank() }?.let { obfs ->
+            params["obfs"]?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { obfs ->
                 put("obfs", JSONObject().put("type", obfs).put("password", params["obfs-password"].orEmpty()))
             }
             put(

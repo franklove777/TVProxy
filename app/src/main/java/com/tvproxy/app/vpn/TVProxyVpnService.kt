@@ -244,9 +244,13 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
             // Android 13+ 支持显式排除路由，确保局域网 HTTP 控制台始终直连可达
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 config.inet4ExcludeRoutes.forEach { exclude ->
-                    builder.excludeRoute(
-                        IpPrefix(InetAddress.getByName(exclude.address), exclude.prefixLength)
-                    )
+                    runCatching {
+                        builder.excludeRoute(
+                            IpPrefix(InetAddress.getByName(exclude.address), exclude.prefixLength)
+                        )
+                    }.onFailure {
+                        Log.w(TAG, "excludeRoute failed for ${exclude.address}/${exclude.prefixLength}", it)
+                    }
                 }
             }
         }
@@ -273,9 +277,12 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
 
     /**
      * 将白名单/黑名单分流规则应用到原生 Android `VpnService.Builder`：
-     * - [SplitTunnelMode.WHITELIST]：调用 `addAllowedApplication`，仅列表内应用走代理。
-     * - [SplitTunnelMode.BLACKLIST]：先排除自身防回环，再对列表内应用调用 `addDisallowedApplication` 直连。
-     * - [SplitTunnelMode.GLOBAL]：仅调用 `addDisallowedApplication(packageName)` 排除自身防回环。
+     * - [SplitTunnelMode.WHITELIST]：自身与列表内应用调用 `addAllowedApplication` 走代理；列表为空时不做过滤。
+     * - [SplitTunnelMode.BLACKLIST]：对列表内应用调用 `addDisallowedApplication` 直连，其余应用（含自身）走代理。
+     * - [SplitTunnelMode.GLOBAL]：不做应用过滤，全部流量（含自身）走代理。
+     *
+     * 注意：不能把自身包名加入 `addDisallowedApplication`，否则本应用的连通性探测、订阅拉取都会绕过代理直连；
+     * 内核出站 socket 已由平台桥接层通过 `VpnService.protect(fd)` 保护，不会产生流量回环。
      */
     private fun applySplitTunnelRules(builder: Builder, splitConfig: SplitTunnelConfig) {
         val selfPkg = packageName
@@ -285,9 +292,13 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
                     .filter { it != selfPkg && isPackageInstalled(it) }
 
                 if (validAllowed.isEmpty()) {
-                    Log.w(TAG, "Whitelist is empty; falling back to disallowing self only")
-                    runCatching { builder.addDisallowedApplication(selfPkg) }
+                    Log.w(TAG, "Whitelist is empty; falling back to global proxy without app filter")
                 } else {
+                    runCatching {
+                        builder.addAllowedApplication(selfPkg)
+                    }.onFailure {
+                        Log.w(TAG, "addAllowedApplication failed for $selfPkg", it)
+                    }
                     validAllowed.forEach { pkg ->
                         runCatching {
                             builder.addAllowedApplication(pkg)
@@ -299,8 +310,6 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
             }
 
             SplitTunnelMode.BLACKLIST -> {
-                // 必须排除自身，避免代理内核及本地 8080 HTTP 服务陷入流量回环
-                runCatching { builder.addDisallowedApplication(selfPkg) }
                 splitConfig.packages
                     .filter { it != selfPkg && isPackageInstalled(it) }
                     .forEach { pkg ->
@@ -313,7 +322,7 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
             }
 
             SplitTunnelMode.GLOBAL -> {
-                runCatching { builder.addDisallowedApplication(selfPkg) }
+                // 不添加任何应用过滤
             }
         }
     }
@@ -413,19 +422,27 @@ class TVProxyVpnService : VpnService(), VpnHostCallback {
         }
 
         fun reloadIfRunning(context: Context) {
-            if (VpnStateHolder.state.value == VpnState.RUNNING) {
+            if (VpnStateHolder.state.value != VpnState.RUNNING) return
+            runCatching {
                 val intent = Intent(context, TVProxyVpnService::class.java).apply {
                     action = ACTION_RELOAD
                 }
-                ContextCompat.startForegroundService(context, intent)
+                // 服务已在前台运行，直接 startService 即可，避免 Android 12+ 后台启动前台服务受限
+                context.startService(intent)
+            }.onFailure {
+                Log.w(TAG, "reloadIfRunning failed", it)
             }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, TVProxyVpnService::class.java).apply {
-                action = ACTION_STOP
+            runCatching {
+                val intent = Intent(context, TVProxyVpnService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.startService(intent)
+            }.onFailure {
+                Log.w(TAG, "stop service failed", it)
             }
-            context.startService(intent)
         }
     }
 }

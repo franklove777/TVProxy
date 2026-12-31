@@ -33,10 +33,19 @@ class MihomoConfigAdapter : KernelConfigAdapter {
         // 导入的完整配置可能自带其他端口/0.0.0.0 监听地址，统一强制指向本地 127.0.0.1:9090
         val controllerRegex = Regex("(?m)^external-controller\\s*:[^\\r\\n]*$")
         val controllerLine = "external-controller: ${ConfigRepository.CLASH_API_ADDRESS}"
-        return if (controllerRegex.containsMatchIn(trimmed)) {
+        val withController = if (controllerRegex.containsMatchIn(trimmed)) {
             controllerRegex.replaceFirst(trimmed, controllerLine)
         } else {
             "$controllerLine\n$trimmed"
+        }
+
+        // 订阅配置可能开启 allow-lan，统一强制关闭，避免代理端口暴露到局域网
+        val allowLanRegex = Regex("(?m)^allow-lan\\s*:[^\\r\\n]*$")
+        val allowLanLine = "allow-lan: false"
+        return if (allowLanRegex.containsMatchIn(withController)) {
+            allowLanRegex.replaceFirst(withController, allowLanLine)
+        } else {
+            "$allowLanLine\n$withController"
         }
     }
 
