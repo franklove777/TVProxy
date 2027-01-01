@@ -2,9 +2,11 @@ package com.tvproxy.app.server
 
 import android.util.Base64
 import android.util.Log
+import com.tvproxy.app.core.ConnectivityChecker
 import com.tvproxy.app.data.ConfigRepository
 import com.tvproxy.app.data.SubscriptionConverter
 import com.tvproxy.app.model.InstalledAppInfo
+import com.tvproxy.app.model.IpEndpointInfo
 import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
@@ -38,6 +40,7 @@ class LanConfigServer(
     private val onTestAllDelays: () -> Unit = {},
     private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
     private val onCheckServices: () -> Unit = {},
+    private val onRefreshIpInfo: () -> Unit = {},
     private val crashLogProvider: () -> String = { "" },
     cacheDir: File? = null
 ) : NanoHTTPD("0.0.0.0", port) {
@@ -94,6 +97,8 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/vpn/toggle" -> handleToggleVpn()
                 method == Method.GET && uri == "/api/services" -> handleGetServices()
                 method == Method.POST && uri == "/api/services/check" -> handleCheckServices()
+                method == Method.GET && uri == "/api/ip-info" -> handleGetIpInfo()
+                method == Method.POST && uri == "/api/ip-info/refresh" -> handleRefreshIpInfo()
                 method == Method.GET && uri == "/api/crash" -> newFixedLengthResponse(
                     Response.Status.OK,
                     "text/plain; charset=utf-8",
@@ -137,7 +142,18 @@ class LanConfigServer(
             put("downloadBps", ui.traffic.downloadBytesPerSec)
             put("uploadBps", ui.traffic.uploadBytesPerSec)
             put("activeConnections", ui.connections.activeConnections)
+            put("uploadTotalBytes", ui.connections.uploadTotalBytes)
+            put("downloadTotalBytes", ui.connections.downloadTotalBytes)
             put("totalTrafficBytes", ui.connections.downloadTotalBytes + ui.connections.uploadTotalBytes)
+            put("memoryUsageBytes", ui.memoryUsageBytes)
+            put(
+                "trafficHistory",
+                JSONArray().apply {
+                    ui.trafficHistory.takeLast(40).forEach { s ->
+                        put(JSONArray().put(s.uploadBps).put(s.downloadBps))
+                    }
+                }
+            )
         }
         return jsonResponse(Response.Status.OK, payload)
     }
@@ -624,6 +640,40 @@ class LanConfigServer(
         )
     }
 
+    private fun handleGetIpInfo(): Response {
+        val ipInfo = uiStateProvider().ipInfo
+        val payload = JSONObject()
+            .put("isLoading", ipInfo.isLoading)
+            .put("updatedAtMs", ipInfo.updatedAtMs)
+            .put("exitIp", ipEndpointToJson(ipInfo.exitIp))
+            .put("entryIp", ipEndpointToJson(ipInfo.entryIp))
+        return jsonResponse(Response.Status.OK, payload)
+    }
+
+    private fun handleRefreshIpInfo(): Response {
+        onRefreshIpInfo()
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject().put("ok", true).put("message", "正在刷新出口与入口 IP 信息...")
+        )
+    }
+
+    private fun ipEndpointToJson(info: IpEndpointInfo): JSONObject {
+        return JSONObject().apply {
+            put("ip", info.ip)
+            put("country", info.country)
+            put("countryCode", info.countryCode)
+            put("flag", ConnectivityChecker.countryCodeToFlag(info.countryCode))
+            put("region", info.region)
+            put("city", info.city)
+            put("isp", info.isp)
+            put("org", info.org)
+            put("asn", info.asn)
+            put("timezone", info.timezone)
+            put("error", info.error)
+        }
+    }
+
     private fun profileToJson(profile: SubscriptionProfile): JSONObject {
         return JSONObject().apply {
             put("id", profile.id)
@@ -684,7 +734,7 @@ class LanConfigServer(
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-              <title>TVProxy 手机配置台</title>
+              <title>TVproxy 手机配置台</title>
               <style>
                 :root {
                   --bg: #faf6f5;
@@ -877,6 +927,35 @@ class LanConfigServer(
                   justify-content: space-between;
                 }
                 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+                .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+                .metric-tile {
+                  background: var(--bg);
+                  border: 1px solid var(--border);
+                  border-radius: 14px;
+                  padding: 10px 10px;
+                }
+                .metric-label { font-size: 11px; color: var(--muted); }
+                .metric-val { font-size: 14px; font-weight: 700; color: var(--ink); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+                .chart-box {
+                  background: var(--bg);
+                  border: 1px solid var(--border);
+                  border-radius: 16px;
+                  padding: 10px 10px 6px;
+                  margin-top: 8px;
+                }
+                .ip-block {
+                  background: var(--bg);
+                  border: 1px solid var(--border);
+                  border-radius: 16px;
+                  padding: 12px 14px;
+                  margin-top: 10px;
+                }
+                .ip-badge { font-size: 11px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+                .ip-main-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+                .ip-country { font-size: 17px; font-weight: 700; }
+                .ip-addr { font-size: 14px; font-weight: 600; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+                .ip-meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+                .ip-meta-grid b { color: var(--ink); font-weight: 600; }
                 .stat-big { font-size: 20px; font-weight: 700; color: var(--ink); margin-top: 2px; }
                 .stat-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
                 .status-pill {
@@ -1249,12 +1328,45 @@ class LanConfigServer(
 
                   <div class="card">
                     <div class="card-title">
-                      <span>网络速度 · <span id="dashCoreName">__CORE_NAME__</span></span>
+                      <span>流量统计 · <span id="dashCoreName">__CORE_NAME__</span></span>
                       <span id="dashSpeedInline">↑ 0B/s &nbsp; ↓ 0B/s</span>
                     </div>
-                    <div class="stat-big" id="dashStatusMsg">正在同步电视端状态...</div>
-                    <div class="stat-sub" id="dashConnSub">活跃连接 0 · 累计流量 0 B</div>
+                    <div class="stat-big" id="dashStatusMsg" style="font-size:16px">正在同步电视端状态...</div>
+                    <div class="chart-box">
+                      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:4px">
+                        <span id="dashChartPeak">峰值 0 B/s</span>
+                        <span><span style="color:#d97706;font-weight:700">● 上传</span> &nbsp; <span style="color:#0284c7;font-weight:700">● 下载</span></span>
+                      </div>
+                      <svg id="trafficChartSvg" viewBox="0 0 320 96" preserveAspectRatio="none" style="width:100%;height:96px;display:block">
+                        <line x1="0" y1="24" x2="320" y2="24" stroke="#e7dcdc" stroke-width="1" />
+                        <line x1="0" y1="48" x2="320" y2="48" stroke="#e7dcdc" stroke-width="1" />
+                        <line x1="0" y1="72" x2="320" y2="72" stroke="#e7dcdc" stroke-width="1" />
+                        <path id="chartDownFill" d="" fill="rgba(2,132,199,0.16)" />
+                        <path id="chartDownLine" d="" fill="none" stroke="#0284c7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                        <path id="chartUpFill" d="" fill="rgba(217,119,6,0.12)" />
+                        <path id="chartUpLine" d="" fill="none" stroke="#d97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </div>
+                    <div class="grid-3">
+                      <div class="metric-tile"><div class="metric-label">上传速度</div><div class="metric-val" id="mUpSpeed" style="color:#d97706">0 B/s</div></div>
+                      <div class="metric-tile"><div class="metric-label">下载速度</div><div class="metric-val" id="mDownSpeed" style="color:#0284c7">0 B/s</div></div>
+                      <div class="metric-tile"><div class="metric-label">活跃连接</div><div class="metric-val" id="mConnCount" style="color:var(--green)">0</div></div>
+                      <div class="metric-tile"><div class="metric-label">上传量</div><div class="metric-val" id="mUpTotal">0 B</div></div>
+                      <div class="metric-tile"><div class="metric-label">下载量</div><div class="metric-val" id="mDownTotal">0 B</div></div>
+                      <div class="metric-tile"><div class="metric-label">内核占用</div><div class="metric-val" id="mMemUsage">--</div></div>
+                    </div>
                     <button class="btn" id="dashToggleBtn" style="margin-top:12px" onclick="toggleTvVpn()">开启电视端代理</button>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-title">
+                      <span>IP 信息（出口 / 入口）</span>
+                      <div style="display:flex;gap:6px">
+                        <button class="mini-btn" id="ipMaskBtn" style="width:auto;padding:0 10px;font-size:12px;font-weight:600" onclick="toggleIpMask()">隐藏 IP</button>
+                        <button class="mini-btn" style="width:auto;padding:0 10px;font-size:12px;font-weight:700" onclick="refreshIpInfo()">刷新</button>
+                      </div>
+                    </div>
+                    <div id="ipInfoContainer" style="font-size:13px;color:var(--muted)">正在获取出口与入口 IP...</div>
                   </div>
 
                   <div class="grid-2">
@@ -1534,7 +1646,7 @@ class LanConfigServer(
                     document.getElementById('tab-' + t).style.display = t === tab ? 'block' : 'none';
                   });
                   if (tab === 'proxies') loadNodes().catch(() => {});
-                  if (tab === 'dashboard') { loadStatus().catch(() => {}); loadServices().catch(() => {}); }
+                  if (tab === 'dashboard') { loadStatus().catch(() => {}); loadIpInfo().catch(() => {}); loadServices().catch(() => {}); }
                   if (tab === 'split') loadApps(false).catch(() => {});
                 }
 
@@ -1747,8 +1859,14 @@ class LanConfigServer(
                   document.getElementById('dashStatusMsg').textContent = s.vpnMessage || '代理未启动';
                   document.getElementById('dashSpeedInline').textContent =
                     '↑ ' + formatBytes(s.uploadBps || 0) + '/s   ↓ ' + formatBytes(s.downloadBps || 0) + '/s';
-                  document.getElementById('dashConnSub').textContent =
-                    '活跃连接 ' + (s.activeConnections || 0) + ' · 累计流量 ' + formatBytes(s.totalTrafficBytes || 0);
+                  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+                  setTxt('mUpSpeed', formatBytes(s.uploadBps || 0) + '/s');
+                  setTxt('mDownSpeed', formatBytes(s.downloadBps || 0) + '/s');
+                  setTxt('mConnCount', String(s.activeConnections || 0));
+                  setTxt('mUpTotal', formatBytes(s.uploadTotalBytes || 0));
+                  setTxt('mDownTotal', formatBytes(s.downloadTotalBytes || 0));
+                  setTxt('mMemUsage', s.memoryUsageBytes > 0 ? formatBytes(s.memoryUsageBytes) : '--');
+                  renderTrafficChart(s.trafficHistory || []);
                   const toggleBtn = document.getElementById('dashToggleBtn');
                   if (toggleBtn) {
                     toggleBtn.textContent = isRunning ? '断开电视端代理' : '开启电视端代理';
@@ -1878,6 +1996,112 @@ class LanConfigServer(
                   const data = await res.json();
                   showToast(data.message || data.error || '已操作');
                   setTimeout(loadStatus, 900);
+                }
+
+                let cachedIpInfo = null;
+                let maskIpEnabled = false;
+
+                function maskIpText(ip) {
+                  if (!ip) return '--';
+                  if (!maskIpEnabled) return ip;
+                  const parts = String(ip).split('.');
+                  return parts.length === 4 ? (parts[0] + '.' + parts[1] + '.*.*') : '***';
+                }
+
+                function toggleIpMask() {
+                  maskIpEnabled = !maskIpEnabled;
+                  const btn = document.getElementById('ipMaskBtn');
+                  if (btn) btn.textContent = maskIpEnabled ? '显示 IP' : '隐藏 IP';
+                  renderIpInfo();
+                }
+
+                function renderIpEndpointBlock(title, info, isLoading) {
+                  if (!info || !info.ip) {
+                    const hint = isLoading ? '正在探测中...' : ((info && info.error) ? info.error : '暂无数据，请点击刷新');
+                    return '<div class="ip-block"><div class="ip-badge">' + escapeHtml(title) + '</div><div style="font-size:13px;color:var(--muted)">' + escapeHtml(hint) + '</div></div>';
+                  }
+                  const loc = [info.city, info.region].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', ') || '--';
+                  return '<div class="ip-block">' +
+                    '<div class="ip-badge">' + escapeHtml(title) + '</div>' +
+                    '<div class="ip-main-row">' +
+                      '<div class="ip-country">' + escapeHtml((info.flag || '🌐') + ' ' + (info.country || info.countryCode || '未知')) + '</div>' +
+                      (info.asn ? '<span class="expire-chip">' + escapeHtml(info.asn) + '</span>' : '') +
+                    '</div>' +
+                    '<div class="ip-addr">IP: ' + escapeHtml(maskIpText(info.ip)) + '</div>' +
+                    '<div class="ip-meta-grid">' +
+                      '<div>服务商：<b>' + escapeHtml(info.isp || '--') + '</b></div>' +
+                      '<div>组织：<b>' + escapeHtml(info.org || info.isp || '--') + '</b></div>' +
+                      '<div>位置：<b>' + escapeHtml(loc) + '</b></div>' +
+                      '<div>时区：<b>' + escapeHtml(info.timezone || '--') + '</b></div>' +
+                    '</div>' +
+                  '</div>';
+                }
+
+                function renderIpInfo() {
+                  const box = document.getElementById('ipInfoContainer');
+                  if (!box || !cachedIpInfo) return;
+                  const isLoading = !!cachedIpInfo.isLoading;
+                  box.innerHTML =
+                    renderIpEndpointBlock('出口 IP · 代理出站', cachedIpInfo.exitIp, isLoading) +
+                    renderIpEndpointBlock('入口 IP · 本地宽带直连', cachedIpInfo.entryIp, isLoading);
+                }
+
+                async function loadIpInfo() {
+                  cachedIpInfo = await (await fetch('/api/ip-info')).json();
+                  renderIpInfo();
+                }
+
+                async function refreshIpInfo() {
+                  showToast('正在刷新出口与入口 IP...');
+                  await fetch('/api/ip-info/refresh', { method: 'POST' });
+                  loadIpInfo().catch(() => {});
+                  setTimeout(() => loadIpInfo().catch(() => {}), 2000);
+                  setTimeout(() => loadIpInfo().catch(() => {}), 4500);
+                }
+
+                function renderTrafficChart(samples) {
+                  const downLine = document.getElementById('chartDownLine');
+                  const downFill = document.getElementById('chartDownFill');
+                  const upLine = document.getElementById('chartUpLine');
+                  const upFill = document.getElementById('chartUpFill');
+                  const peakEl = document.getElementById('dashChartPeak');
+                  if (!downLine || !upLine) return;
+                  let maxVal = 1024;
+                  for (let i = 0; i < samples.length; i++) {
+                    const pair = samples[i];
+                    if (pair[0] > maxVal) maxVal = pair[0];
+                    if (pair[1] > maxVal) maxVal = pair[1];
+                  }
+                  if (peakEl) peakEl.textContent = '峰值 ' + formatBytes(maxVal) + '/s';
+                  if (samples.length < 2) {
+                    downLine.setAttribute('d', '');
+                    downFill.setAttribute('d', '');
+                    upLine.setAttribute('d', '');
+                    upFill.setAttribute('d', '');
+                    return;
+                  }
+                  const W = 320, H = 90, TOP = 6;
+                  function buildPaths(idxVal) {
+                    const pts = samples.map((s, i) => {
+                      const x = (W * i) / (samples.length - 1);
+                      const r = Math.min(1, Math.max(0, (s[idxVal] || 0) / maxVal));
+                      const y = TOP + (H - TOP) * (1 - r);
+                      return [x, y];
+                    });
+                    let d = 'M ' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+                    for (let i = 1; i < pts.length; i++) {
+                      const mx = ((pts[i - 1][0] + pts[i][0]) / 2).toFixed(1);
+                      d += ' C ' + mx + ' ' + pts[i - 1][1].toFixed(1) + ', ' + mx + ' ' + pts[i][1].toFixed(1) + ', ' + pts[i][0].toFixed(1) + ' ' + pts[i][1].toFixed(1);
+                    }
+                    const fill = d + ' L ' + pts[pts.length - 1][0].toFixed(1) + ' ' + H + ' L ' + pts[0][0].toFixed(1) + ' ' + H + ' Z';
+                    return [d, fill];
+                  }
+                  const dDown = buildPaths(1);
+                  const dUp = buildPaths(0);
+                  downLine.setAttribute('d', dDown[0]);
+                  downFill.setAttribute('d', dDown[1]);
+                  upLine.setAttribute('d', dUp[0]);
+                  upFill.setAttribute('d', dUp[1]);
                 }
 
                 async function loadServices() {
@@ -2339,11 +2563,14 @@ class LanConfigServer(
                 }
 
                 async function bootstrap() {
-                  await Promise.allSettled([loadProfiles(), loadStatus(), loadNodes(), loadServices(), loadApps(false)]);
+                  await Promise.allSettled([loadProfiles(), loadStatus(), loadIpInfo(), loadNodes(), loadServices(), loadApps(false)]);
                   setInterval(() => {
                     loadStatus().catch(() => {});
                     if (activeTab === 'proxies') loadNodes().catch(() => {});
-                    if (activeTab === 'dashboard') loadServices().catch(() => {});
+                    if (activeTab === 'dashboard') {
+                      loadServices().catch(() => {});
+                      loadIpInfo().catch(() => {});
+                    }
                   }, 3000);
                 }
 

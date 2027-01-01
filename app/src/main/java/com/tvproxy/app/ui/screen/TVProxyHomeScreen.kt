@@ -1,6 +1,7 @@
 package com.tvproxy.app.ui.screen
 
 import android.content.Context
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -28,11 +29,14 @@ import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,7 +52,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -59,7 +69,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
+import com.tvproxy.app.core.ConnectivityChecker
 import com.tvproxy.app.model.InstalledAppInfo
+import com.tvproxy.app.model.IpEndpointInfo
+import com.tvproxy.app.model.IpInfoState
 import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.ServiceCheckResult
@@ -67,6 +80,7 @@ import com.tvproxy.app.model.ServiceCheckStatus
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SubscriptionProfile
 import com.tvproxy.app.model.TVProxyUiState
+import com.tvproxy.app.model.TrafficSample
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.ui.components.FocusableTvCard
 import com.tvproxy.app.ui.components.MasterControlPanel
@@ -95,8 +109,14 @@ enum class DashboardModuleType(
     ),
     REALTIME_SPEED(
         id = "realtime_speed",
-        title = "实时网速",
-        subtitle = "上下行实时吞吐速率",
+        title = "流量统计",
+        subtitle = "实时网速曲线、流量与内核占用",
+        defaultEnabled = true
+    ),
+    IP_INFO(
+        id = "ip_info",
+        title = "IP 信息",
+        subtitle = "代理出口 IP 与本地入口 IP 详情",
         defaultEnabled = true
     ),
     SERVICE_STATUS(
@@ -208,6 +228,7 @@ fun TVProxyHomeScreen(
     onSelectProfile: (String) -> Unit = {},
     onCheckAllServices: () -> Unit = {},
     onCheckSingleService: (String) -> Unit = {},
+    onRefreshIpInfo: () -> Unit = {},
     onRefreshInstalledApps: () -> Unit = {},
     onCycleSplitTunnelMode: () -> Unit = {},
     onToggleSplitTunnelPackage: (String) -> Unit = {}
@@ -218,6 +239,8 @@ fun TVProxyHomeScreen(
     var isProfileDialogVisible by remember { mutableStateOf(false) }
     var isServiceDialogVisible by remember { mutableStateOf(false) }
     var isAppsDialogVisible by remember { mutableStateOf(false) }
+    var isIpInfoDialogVisible by remember { mutableStateOf(false) }
+    var isTrafficDialogVisible by remember { mutableStateOf(false) }
 
     val masterSwitchFocusRequester = remember { FocusRequester() }
     val testDelayFocusRequester = remember { FocusRequester() }
@@ -267,6 +290,8 @@ fun TVProxyHomeScreen(
             isProfileDialogVisible = false
             isServiceDialogVisible = false
             isAppsDialogVisible = false
+            isIpInfoDialogVisible = false
+            isTrafficDialogVisible = false
         } else if (wasQrDialogOpen) {
             wasQrDialogOpen = false
             if (!isAppsDialogVisible) {
@@ -276,9 +301,13 @@ fun TVProxyHomeScreen(
         }
     }
 
-    // 4. 订阅切换 / 外网检测 / 应用列表弹窗关闭后恢复焦点至主控开关
+    // 4. 订阅切换 / 外网检测 / IP 详情 / 流量图表 / 应用列表弹窗关闭后恢复焦点至主控开关
     var wasAuxDialogOpen by remember { mutableStateOf(false) }
-    val anyAuxDialogOpen = isProfileDialogVisible || isServiceDialogVisible || isAppsDialogVisible
+    val anyAuxDialogOpen = isProfileDialogVisible ||
+        isServiceDialogVisible ||
+        isAppsDialogVisible ||
+        isIpInfoDialogVisible ||
+        isTrafficDialogVisible
     LaunchedEffect(anyAuxDialogOpen) {
         if (anyAuxDialogOpen) {
             wasAuxDialogOpen = true
@@ -329,6 +358,15 @@ fun TVProxyHomeScreen(
                     if (uiState.serviceChecks.all { it.status == ServiceCheckStatus.IDLE }) {
                         onCheckAllServices()
                     }
+                },
+                onOpenIpInfo = {
+                    isIpInfoDialogVisible = true
+                    if (uiState.ipInfo.exitIp.ip.isBlank() && !uiState.ipInfo.isLoading) {
+                        onRefreshIpInfo()
+                    }
+                },
+                onOpenTrafficStats = {
+                    isTrafficDialogVisible = true
                 },
                 onOpenProfileSwitcher = {
                     if (uiState.profiles.isEmpty()) onOpenQrDialog() else isProfileDialogVisible = true
@@ -402,6 +440,22 @@ fun TVProxyHomeScreen(
                 onCheckAll = onCheckAllServices,
                 onCheckSingle = onCheckSingleService,
                 onDismiss = { isServiceDialogVisible = false }
+            )
+        }
+
+        if (isIpInfoDialogVisible) {
+            IpInfoDialog(
+                ipInfo = uiState.ipInfo,
+                outboundMode = uiState.outboundMode,
+                onRefresh = onRefreshIpInfo,
+                onDismiss = { isIpInfoDialogVisible = false }
+            )
+        }
+
+        if (isTrafficDialogVisible) {
+            TrafficStatsDialog(
+                uiState = uiState,
+                onDismiss = { isTrafficDialogVisible = false }
             )
         }
 
@@ -482,6 +536,8 @@ private fun ModularDashboardStrip(
     firstNodeFocusRequester: FocusRequester?,
     onCycleOutboundMode: () -> Unit,
     onOpenServiceStatus: () -> Unit,
+    onOpenIpInfo: () -> Unit,
+    onOpenTrafficStats: () -> Unit,
     onOpenProfileSwitcher: () -> Unit,
     onOpenTvApps: () -> Unit,
     onToggleTheme: () -> Unit,
@@ -531,10 +587,11 @@ private fun ModularDashboardStrip(
                         when (config.type) {
                             DashboardModuleType.OPERATION_MODE -> onCycleOutboundMode()
                             DashboardModuleType.SERVICE_STATUS -> onOpenServiceStatus()
+                            DashboardModuleType.IP_INFO -> onOpenIpInfo()
+                            DashboardModuleType.REALTIME_SPEED,
+                            DashboardModuleType.CONNECTION_STATS -> onOpenTrafficStats()
                             DashboardModuleType.ACTIVE_PROFILE -> onOpenProfileSwitcher()
                             DashboardModuleType.TV_APPS -> onOpenTvApps()
-                            DashboardModuleType.REALTIME_SPEED,
-                            DashboardModuleType.CONNECTION_STATS -> Unit
                         }
                     },
                     modifier = Modifier
@@ -716,11 +773,35 @@ private fun DashboardModuleCard(
         DashboardModuleType.REALTIME_SPEED -> {
             icon = Icons.Rounded.SwapVert
             iconTint = TVProxyColors.StatusGreen
-            badgeText = if (isRunning) "实时" else "待机"
+            badgeText = if (isRunning) "OK 图表" else "OK 统计"
             badgeColor = if (isRunning) TVProxyColors.StatusGreen else TVProxyColors.TextSecondary
             primaryValue = "↓ ${formatBytes(uiState.traffic.downloadBytesPerSec)}/s"
             primaryColor = if (isRunning) TVProxyColors.StatusGreen else TVProxyColors.TextPrimary
-            secondaryValue = "↑ ${formatBytes(uiState.traffic.uploadBytesPerSec)}/s"
+            secondaryValue = "↑ ${formatBytes(uiState.traffic.uploadBytesPerSec)}/s · ${uiState.connections.activeConnections} 连接"
+        }
+
+        DashboardModuleType.IP_INFO -> {
+            val exit = uiState.ipInfo.exitIp
+            val entry = uiState.ipInfo.entryIp
+            icon = Icons.Rounded.LocationOn
+            iconTint = TVProxyColors.AccentCyan
+            badgeText = if (uiState.ipInfo.isLoading) "检测中" else "OK 详情"
+            badgeColor = if (exit.ip.isNotBlank()) TVProxyColors.AccentCyan else TVProxyColors.TextSecondary
+            primaryValue = when {
+                uiState.ipInfo.isLoading && exit.ip.isBlank() -> "正在获取 IP..."
+                exit.ip.isNotBlank() -> {
+                    val flag = ConnectivityChecker.countryCodeToFlag(exit.countryCode)
+                    val place = listOf(exit.country, exit.city).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                    "$flag ${place.ifBlank { exit.ip }}"
+                }
+                else -> "出口 / 入口 IP"
+            }
+            primaryColor = if (exit.ip.isNotBlank()) TVProxyColors.TextPrimary else TVProxyColors.TextSecondary
+            secondaryValue = when {
+                exit.ip.isNotBlank() -> "出口 ${exit.ip}" + if (entry.ip.isNotBlank()) " · 入口 ${entry.ip}" else ""
+                entry.ip.isNotBlank() -> "本地入口 ${entry.ip} · 按 OK 刷新"
+                else -> "按 OK 查看出口与入口 IP 信息"
+            }
         }
 
         DashboardModuleType.SERVICE_STATUS -> {
@@ -1966,5 +2047,604 @@ private fun TvAppsSplitDialog(
                 }
             }
         }
+    }
+}
+
+/**
+ * 出口 / 入口公网 IP 信息详情弹窗（对标 Clash Verge / FlClash IP 信息卡片）。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun IpInfoDialog(
+    ipInfo: IpInfoState,
+    outboundMode: OutboundMode,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var maskIp by remember { mutableStateOf(false) }
+    val refreshFocusRequester = remember { FocusRequester() }
+    val maskFocusRequester = remember { FocusRequester() }
+    val closeFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(50)
+        runCatching { refreshFocusRequester.requestFocus() }
+    }
+
+    fun formatIpText(ip: String): String {
+        if (ip.isBlank()) return "--"
+        if (!maskIp) return ip
+        val parts = ip.split(".")
+        return if (parts.size == 4) "${parts[0]}.${parts[1]}.*.*" else "***"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .width(760.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(TVProxyColors.SurfaceElevated)
+                .border(2.dp, TVProxyColors.FocusBorder, RoundedCornerShape(24.dp))
+                .padding(24.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocationOn,
+                        contentDescription = null,
+                        tint = TVProxyColors.AccentCyan,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "IP 信息（出口 / 入口）",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (ipInfo.isLoading) "正在探测出口与入口 IP..." else "当前模式：${outboundMode.label}",
+                            color = TVProxyColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FocusableTvCard(
+                        onClick = onRefresh,
+                        cornerRadius = 12.dp,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .focusRequester(refreshFocusRequester)
+                            .focusProperties {
+                                left = FocusRequester.Cancel
+                                right = maskFocusRequester
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = TVProxyColors.AccentCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (ipInfo.isLoading) "刷新中" else "刷新",
+                                color = TVProxyColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    FocusableTvCard(
+                        onClick = { maskIp = !maskIp },
+                        isActive = maskIp,
+                        cornerRadius = 12.dp,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .focusRequester(maskFocusRequester)
+                            .focusProperties {
+                                left = refreshFocusRequester
+                                right = closeFocusRequester
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (maskIp) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                contentDescription = null,
+                                tint = TVProxyColors.TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (maskIp) "显示 IP" else "隐藏 IP",
+                                color = TVProxyColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    FocusableTvCard(
+                        onClick = onDismiss,
+                        cornerRadius = 12.dp,
+                        focusedBorderColor = TVProxyColors.FocusBorderWhite,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .focusRequester(closeFocusRequester)
+                            .focusProperties {
+                                left = maskFocusRequester
+                                right = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "返回",
+                                color = TVProxyColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 出口 IP（代理）卡片
+            IpEndpointCard(
+                badge = "出口 IP · 代理出站",
+                badgeColor = TVProxyColors.AccentCyan,
+                info = ipInfo.exitIp,
+                formattedIp = formatIpText(ipInfo.exitIp.ip),
+                isLoading = ipInfo.isLoading
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 入口 IP（本地直连）卡片
+            val sameAsExit = ipInfo.entryIp.ip.isNotBlank() && ipInfo.entryIp.ip == ipInfo.exitIp.ip
+            IpEndpointCard(
+                badge = if (sameAsExit && outboundMode == OutboundMode.GLOBAL) {
+                    "入口 IP · 全局模式下与出口一致"
+                } else {
+                    "入口 IP · 本地宽带直连"
+                },
+                badgeColor = TVProxyColors.StatusGreen,
+                info = ipInfo.entryIp,
+                formattedIp = formatIpText(ipInfo.entryIp.ip),
+                isLoading = ipInfo.isLoading
+            )
+        }
+    }
+}
+
+@Composable
+private fun IpEndpointCard(
+    badge: String,
+    badgeColor: Color,
+    info: IpEndpointInfo,
+    formattedIp: String,
+    isLoading: Boolean
+) {
+    val flag = ConnectivityChecker.countryCodeToFlag(info.countryCode)
+    val locationText = listOf(info.city, info.region)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .joinToString(", ")
+        .ifBlank { "--" }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(TVProxyColors.Surface)
+            .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(16.dp))
+            .padding(16.dp)
+    ) {
+        Text(
+            text = badge,
+            color = badgeColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (info.ip.isBlank()) {
+            Text(
+                text = when {
+                    isLoading -> "正在查询中..."
+                    info.error.isNotBlank() -> info.error
+                    else -> "暂无数据，按「刷新」重新查询"
+                },
+                color = TVProxyColors.TextSecondary,
+                fontSize = 14.sp
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                // 左列：国旗 + 国家 + IP + 自治域 ASN
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "$flag  ${info.country.ifBlank { info.countryCode.ifBlank { "未知地区" } }}",
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "IP: $formattedIp",
+                        color = TVProxyColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "自治域: ${info.asn.ifBlank { "--" }}",
+                        color = TVProxyColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+
+                // 右列：服务商 / 组织 / 位置 / 时区
+                Column(
+                    modifier = Modifier.weight(1.35f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    IpMetaRow("服务商", info.isp.ifBlank { "--" })
+                    IpMetaRow("组织", info.org.ifBlank { info.isp.ifBlank { "--" } })
+                    IpMetaRow("位置", locationText)
+                    IpMetaRow("时区", info.timezone.ifBlank { "--" })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IpMetaRow(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = "$label: ",
+            color = TVProxyColors.TextSecondary,
+            fontSize = 13.sp
+        )
+        Text(
+            text = value,
+            color = TVProxyColors.TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * 流量统计弹窗（对标 Clash Verge 流量统计：双曲线实时网速折线图 + 6 项核心指标卡片）。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TrafficStatsDialog(
+    uiState: TVProxyUiState,
+    onDismiss: () -> Unit
+) {
+    val closeFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(50)
+        runCatching { closeFocusRequester.requestFocus() }
+    }
+
+    val history = uiState.trafficHistory
+    val maxBps = (history.maxOfOrNull { maxOf(it.uploadBps, it.downloadBps) } ?: 0L).coerceAtLeast(1024L)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .width(820.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(TVProxyColors.SurfaceElevated)
+                .border(2.dp, TVProxyColors.FocusBorder, RoundedCornerShape(24.dp))
+                .padding(24.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DataUsage,
+                        contentDescription = null,
+                        tint = TVProxyColors.StatusAmber,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "流量统计",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "最近 ${history.size} 秒实时吞吐曲线 · 平滑渲染",
+                            color = TVProxyColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                FocusableTvCard(
+                    onClick = onDismiss,
+                    cornerRadius = 12.dp,
+                    focusedBorderColor = TVProxyColors.FocusBorderWhite,
+                    modifier = Modifier
+                        .height(40.dp)
+                        .focusRequester(closeFocusRequester)
+                        .focusProperties {
+                            left = FocusRequester.Cancel
+                            right = FocusRequester.Cancel
+                            up = FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "返回",
+                            color = TVProxyColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 实时网速双曲线折线图（上传橙色 / 下载蓝色）
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(175.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(TVProxyColors.Surface)
+                    .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                TrafficDualLineChart(
+                    samples = history,
+                    maxBps = maxBps,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // 左上峰值刻度 & 右上图例
+                Text(
+                    text = "峰值 ${formatBytes(maxBps)}/s",
+                    color = TVProxyColors.TextSecondary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.TopStart)
+                )
+                Row(
+                    modifier = Modifier.align(Alignment.TopEnd),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(text = "● 上传", color = TVProxyColors.StatusAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(text = "● 下载", color = TVProxyColors.AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 6 宫格核心流量指标（2 行 x 3 列）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TrafficStatTile(
+                    label = "上传速度",
+                    value = "${formatBytes(uiState.traffic.uploadBytesPerSec)}/s",
+                    accent = TVProxyColors.StatusAmber,
+                    modifier = Modifier.weight(1f)
+                )
+                TrafficStatTile(
+                    label = "下载速度",
+                    value = "${formatBytes(uiState.traffic.downloadBytesPerSec)}/s",
+                    accent = TVProxyColors.AccentCyan,
+                    modifier = Modifier.weight(1f)
+                )
+                TrafficStatTile(
+                    label = "活跃连接",
+                    value = "${uiState.connections.activeConnections}",
+                    accent = TVProxyColors.StatusGreen,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TrafficStatTile(
+                    label = "上传量",
+                    value = formatBytes(uiState.connections.uploadTotalBytes),
+                    accent = TVProxyColors.StatusAmber,
+                    modifier = Modifier.weight(1f)
+                )
+                TrafficStatTile(
+                    label = "下载量",
+                    value = formatBytes(uiState.connections.downloadTotalBytes),
+                    accent = TVProxyColors.AccentCyan,
+                    modifier = Modifier.weight(1f)
+                )
+                TrafficStatTile(
+                    label = "内核占用",
+                    value = if (uiState.memoryUsageBytes > 0L) formatBytes(uiState.memoryUsageBytes) else "--",
+                    accent = TVProxyColors.StatusRed,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrafficDualLineChart(
+    samples: List<TrafficSample>,
+    maxBps: Long,
+    modifier: Modifier = Modifier
+) {
+    val gridColor = TVProxyColors.UnfocusedBorder
+    val downColor = TVProxyColors.AccentCyan
+    val upColor = TVProxyColors.StatusAmber
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val topPad = 20.dp.toPx()
+        val bottomPad = 6.dp.toPx()
+        val chartH = (h - topPad - bottomPad).coerceAtLeast(10f)
+
+        // 背景水平网格线
+        for (step in 0..3) {
+            val y = topPad + chartH * (step / 3f)
+            drawLine(
+                color = gridColor.copy(alpha = 0.55f),
+                start = Offset(0f, y),
+                end = Offset(w, y),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+
+        if (samples.size < 2) return@Canvas
+
+        fun buildSmoothPaths(extractor: (TrafficSample) -> Long): Pair<Path, Path> {
+            val points = samples.mapIndexed { idx, s ->
+                val x = w * (idx.toFloat() / (samples.size - 1).coerceAtLeast(1))
+                val ratio = (extractor(s).toFloat() / maxBps.toFloat()).coerceIn(0f, 1f)
+                val y = topPad + chartH * (1f - ratio)
+                Offset(x, y)
+            }
+            val linePath = Path().apply {
+                moveTo(points.first().x, points.first().y)
+                for (i in 1 until points.size) {
+                    val prev = points[i - 1]
+                    val curr = points[i]
+                    val midX = (prev.x + curr.x) / 2f
+                    cubicTo(midX, prev.y, midX, curr.y, curr.x, curr.y)
+                }
+            }
+            val fillPath = Path().apply {
+                addPath(linePath)
+                lineTo(points.last().x, topPad + chartH)
+                lineTo(points.first().x, topPad + chartH)
+                close()
+            }
+            return linePath to fillPath
+        }
+
+        val (downLine, downFill) = buildSmoothPaths { it.downloadBps }
+        drawPath(
+            path = downFill,
+            brush = Brush.verticalGradient(
+                colors = listOf(downColor.copy(alpha = 0.28f), Color.Transparent),
+                startY = topPad,
+                endY = topPad + chartH
+            )
+        )
+        drawPath(
+            path = downLine,
+            color = downColor,
+            style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+
+        val (upLine, upFill) = buildSmoothPaths { it.uploadBps }
+        drawPath(
+            path = upFill,
+            brush = Brush.verticalGradient(
+                colors = listOf(upColor.copy(alpha = 0.18f), Color.Transparent),
+                startY = topPad,
+                endY = topPad + chartH
+            )
+        )
+        drawPath(
+            path = upLine,
+            color = upColor,
+            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+}
+
+@Composable
+private fun TrafficStatTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(TVProxyColors.Surface)
+            .border(1.dp, TVProxyColors.UnfocusedBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Text(
+            text = label,
+            color = TVProxyColors.TextSecondary,
+            fontSize = 12.sp
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = value,
+            color = accent,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

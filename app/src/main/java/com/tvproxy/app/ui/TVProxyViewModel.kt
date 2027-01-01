@@ -2,6 +2,7 @@ package com.tvproxy.app.ui
 
 import android.app.Application
 import android.net.VpnService
+import android.os.Debug
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,6 +11,7 @@ import com.tvproxy.app.core.ConnectivityChecker
 import com.tvproxy.app.core.CoreKernelProvider
 import com.tvproxy.app.core.KernelApiClient
 import com.tvproxy.app.model.ConnectionSummary
+import com.tvproxy.app.model.IpInfoState
 import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyGroup
 import com.tvproxy.app.model.ProxyNode
@@ -17,6 +19,7 @@ import com.tvproxy.app.model.ServiceCheckStatus
 import com.tvproxy.app.model.SplitTunnelConfig
 import com.tvproxy.app.model.SplitTunnelMode
 import com.tvproxy.app.model.TVProxyUiState
+import com.tvproxy.app.model.TrafficSample
 import com.tvproxy.app.model.TrafficStats
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.server.LanConfigServer
@@ -28,6 +31,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,11 +72,16 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
     private var lanServer: LanConfigServer? = null
     private var telemetryJob: Job? = null
+    private var ipRefreshJob: Job? = null
+
+    @Volatile
+    private var sortByDelayEnabled: Boolean = false
 
     init {
         scanInstalledAppsOnStartup()
         startLanConfigServer()
         observeCoreAndConfigStates()
+        refreshIpInfo()
     }
 
     /**
@@ -134,6 +143,9 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     onCheckServices = {
                         checkAllServices()
                     },
+                    onRefreshIpInfo = {
+                        refreshIpInfo()
+                    },
                     crashLogProvider = { app.readLastCrashLog() },
                     cacheDir = app.cacheDir
                 )
@@ -169,7 +181,11 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 if (vpnState == VpnState.RUNNING) {
+                    val wasStopped = telemetryJob?.isActive != true
                     startKernelTelemetry()
+                    if (wasStopped) {
+                        scheduleDelayedIpRefresh(1_200L)
+                    }
                 } else {
                     stopKernelTelemetry()
                 }
@@ -189,7 +205,9 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     configRepository.getLocalNodesPreview()
                 }
                 _uiState.update { current ->
-                    val delayMap = collectDelayMap(current)
+                    val switchedProfile = current.activeProfileId != activeId
+                    if (switchedProfile) sortByDelayEnabled = false
+                    val delayMap = if (switchedProfile) emptyMap() else collectDelayMap(current)
                     val incomingGroups = preview.groups.ifEmpty {
                         if (preview.nodes.isNotEmpty()) {
                             listOf(
@@ -204,7 +222,10 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                             emptyList()
                         }
                     }
-                    val mergedGroups = applyDelayMapToGroups(incomingGroups, delayMap)
+                    val mergedGroups = finalizeGroups(
+                        groups = applyDelayMapToGroups(incomingGroups, delayMap),
+                        applySort = sortByDelayEnabled && !current.isTestingAllDelays
+                    )
                     val activeGroup = mergedGroups.firstOrNull { it.name == current.activeGroupName }
                         ?: mergedGroups.firstOrNull { it.name == preview.groupName }
                         ?: mergedGroups.firstOrNull()
@@ -256,16 +277,20 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                                     emptyList()
                                 }
                             }
-                            val mergedGroups = incomingGroups.map { group ->
+                            val rawMergedGroups = incomingGroups.map { group ->
                                 group.copy(
                                     nodes = group.nodes.map { node ->
                                         node.copy(
-                                            delayMs = node.delayMs ?: delayMap[node.name],
+                                            delayMs = delayMap[node.name] ?: node.delayMs,
                                             isTesting = node.name in testingSet
                                         )
                                     }
                                 )
                             }
+                            val mergedGroups = finalizeGroups(
+                                groups = rawMergedGroups,
+                                applySort = sortByDelayEnabled && !current.isTestingAllDelays
+                            )
                             val activeGroup = mergedGroups.firstOrNull { it.name == current.activeGroupName }
                                 ?: mergedGroups.firstOrNull { it.name == snapshot.groupName }
                                 ?: mergedGroups.firstOrNull()
@@ -286,7 +311,21 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
             launch {
                 apiClient.observeTrafficStream().collect { traffic ->
-                    _uiState.update { it.copy(traffic = traffic, isApiReachable = true) }
+                    val sample = TrafficSample(
+                        timestampMs = System.currentTimeMillis(),
+                        uploadBps = traffic.uploadBytesPerSec,
+                        downloadBps = traffic.downloadBytesPerSec
+                    )
+                    val memBytes = currentProcessMemoryBytes()
+                    _uiState.update { state ->
+                        val nextHistory = (state.trafficHistory + sample).takeLast(MAX_TRAFFIC_SAMPLES)
+                        state.copy(
+                            traffic = traffic,
+                            trafficHistory = nextHistory,
+                            memoryUsageBytes = memBytes,
+                            isApiReachable = true
+                        )
+                    }
                 }
             }
 
@@ -333,8 +372,71 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         delayMap: Map<String, Int?>
     ): List<ProxyGroup> {
         return groups.map { g ->
-            g.copy(nodes = g.nodes.map { n -> n.copy(delayMs = n.delayMs ?: delayMap[n.name]) })
+            g.copy(nodes = g.nodes.map { n -> n.copy(delayMs = delayMap[n.name] ?: n.delayMs) })
         }
+    }
+
+    /**
+     * 1. 为主策略组中引用的子策略组（如「香港节点」「自动选择」）自动汇总代表延迟（优先取其当前选中节点延迟，其次取组内最快有效延迟）；
+     * 2. 当 [applySort] 为 true 时，对每个分组按延迟升序排序：有效低延迟排最前，未测速/直连居中，超时节点（-1）沉底。
+     */
+    private fun finalizeGroups(
+        groups: List<ProxyGroup>,
+        applySort: Boolean
+    ): List<ProxyGroup> {
+        if (groups.isEmpty()) return emptyList()
+
+        // 计算每个子分组的代表延迟，使「节点选择」里的子分组卡片也能显示真实延迟并参与排序
+        val groupRepresentativeDelay = mutableMapOf<String, Int>()
+        groups.forEach { g ->
+            val selectedDelay = g.nodes.firstOrNull { it.name == g.selectedNode }?.delayMs
+            val fastestValid = g.nodes.mapNotNull { it.delayMs }.filter { it > 0 }.minOrNull()
+            val allTimedOut = g.nodes.isNotEmpty() &&
+                g.nodes.all { (it.delayMs ?: 0) < 0 || it.name.equals("direct", ignoreCase = true) } &&
+                g.nodes.any { (it.delayMs ?: 0) < 0 }
+            val rep = when {
+                selectedDelay != null && selectedDelay > 0 -> selectedDelay
+                fastestValid != null -> fastestValid
+                allTimedOut -> -1
+                else -> null
+            }
+            if (rep != null) groupRepresentativeDelay[g.name] = rep
+        }
+
+        return groups.map { g ->
+            val enrichedNodes = g.nodes.map { node ->
+                val repDelay = groupRepresentativeDelay[node.name]
+                if (repDelay != null) {
+                    node.copy(delayMs = repDelay)
+                } else {
+                    node
+                }
+            }
+            val finalNodes = if (applySort) sortNodesByDelay(enrichedNodes) else enrichedNodes
+            g.copy(nodes = finalNodes)
+        }
+    }
+
+    private fun sortNodesByDelay(nodes: List<ProxyNode>): List<ProxyNode> {
+        return nodes.withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<ProxyNode>>(
+                    { item ->
+                        val d = item.value.delayMs
+                        when {
+                            d != null && d > 0 -> 0 // 有效测速节点优先排在最前
+                            d == null -> 1          // 未测速/直连居中
+                            else -> 2               // 超时(-1)沉底
+                        }
+                    },
+                    { item ->
+                        val d = item.value.delayMs
+                        if (d != null && d > 0) d else Int.MAX_VALUE
+                    },
+                    { item -> item.index } // 相同条件下保持原顺序稳定
+                )
+            )
+            .map { it.value }
     }
 
     fun selectGroup(groupName: String) {
@@ -383,6 +485,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
             configRepository.updatePreferredNode(targetGroupName, node.name)
             if (_uiState.value.vpnState == VpnState.RUNNING) {
                 apiClient.selectProxyNode(targetGroupName, node.name)
+                scheduleDelayedIpRefresh(900L)
             }
         }
     }
@@ -464,17 +567,18 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
         val nonTestableTypes = setOf("selector", "urltest", "fallback", "loadbalance", "direct", "block")
         val groupNames = stateSnapshot.proxyGroups.map { it.name }.toSet()
-        // 优先测当前分类下的真实节点；若当前主分类仅引用子分组，则测全部分组中的所有真实节点
-        val currentRealNodes = stateSnapshot.nodes.filter {
-            it.type.lowercase() !in nonTestableTypes && it.name !in groupNames && !it.name.equals("direct", ignoreCase = true)
+        val isRealProxyNode: (ProxyNode) -> Boolean = { node ->
+            node.type.lowercase() !in nonTestableTypes &&
+                node.name !in groupNames &&
+                !node.name.equals("direct", ignoreCase = true)
         }
-        val targetNames = (if (currentRealNodes.isNotEmpty()) {
-            currentRealNodes.map { it.name }
-        } else {
-            stateSnapshot.proxyGroups.flatMap { it.nodes }
-                .filter { it.type.lowercase() !in nonTestableTypes && it.name !in groupNames && !it.name.equals("direct", ignoreCase = true) }
-                .map { it.name }
-        }).distinct()
+
+        // 测试全部分组中的所有真实节点（当前正在查看的分组节点排在最前面优先测，避免漏测其他分类）
+        val currentRealNames = stateSnapshot.nodes.filter(isRealProxyNode).map { it.name }
+        val allGroupRealNames = stateSnapshot.proxyGroups.flatMap { it.nodes }
+            .filter(isRealProxyNode)
+            .map { it.name }
+        val targetNames = (currentRealNames + allGroupRealNames).distinct()
 
         if (targetNames.isEmpty()) return
         val targetSet = targetNames.toSet()
@@ -528,16 +632,64 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                 }.awaitAll()
             }
 
+            // 全部测速完成后，自动汇总子分组延迟并按延迟升序排序（最快节点置顶，超时沉底）
+            sortByDelayEnabled = true
             _uiState.update { state ->
+                val clearedGroups = state.proxyGroups.map { g ->
+                    g.copy(nodes = g.nodes.map { it.copy(isTesting = false) })
+                }
+                val sortedGroups = finalizeGroups(clearedGroups, applySort = true)
+                val activeGroup = sortedGroups.firstOrNull { it.name == state.activeGroupName }
+                val sortedActiveNodes = activeGroup?.nodes
+                    ?: sortNodesByDelay(state.nodes.map { it.copy(isTesting = false) })
                 state.copy(
                     isTestingAllDelays = false,
-                    proxyGroups = state.proxyGroups.map { g ->
-                        g.copy(nodes = g.nodes.map { it.copy(isTesting = false) })
-                    },
-                    nodes = state.nodes.map { it.copy(isTesting = false) }
+                    proxyGroups = sortedGroups,
+                    nodes = sortedActiveNodes
                 )
             }
         }
+    }
+
+    fun refreshIpInfo() {
+        ipRefreshJob?.cancel()
+        ipRefreshJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(ipInfo = state.ipInfo.copy(isLoading = true))
+            }
+            coroutineScope {
+                val exitDeferred = async(Dispatchers.IO) { ConnectivityChecker.fetchExitIp() }
+                val entryDeferred = async(Dispatchers.IO) { ConnectivityChecker.fetchEntryIp() }
+                val exit = exitDeferred.await()
+                val entry = entryDeferred.await()
+                _uiState.update { state ->
+                    state.copy(
+                        ipInfo = IpInfoState(
+                            isLoading = false,
+                            exitIp = exit,
+                            entryIp = entry,
+                            updatedAtMs = System.currentTimeMillis()
+                        ),
+                        memoryUsageBytes = currentProcessMemoryBytes()
+                    )
+                }
+            }
+        }
+    }
+
+    private fun scheduleDelayedIpRefresh(delayMs: Long) {
+        ipRefreshJob?.cancel()
+        ipRefreshJob = viewModelScope.launch {
+            delay(delayMs)
+            refreshIpInfo()
+        }
+    }
+
+    private fun currentProcessMemoryBytes(): Long {
+        val rt = Runtime.getRuntime()
+        val jvmUsed = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
+        val nativeUsed = runCatching { Debug.getNativeHeapAllocatedSize() }.getOrDefault(0L)
+        return jvmUsed + nativeUsed
     }
 
     fun checkAllServices() {
@@ -655,5 +807,6 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val TAG = "TVProxyViewModel"
+        private const val MAX_TRAFFIC_SAMPLES = 60
     }
 }

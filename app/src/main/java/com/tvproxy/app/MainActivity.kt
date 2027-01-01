@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
                     onSelectProfile = viewModel::selectProfile,
                     onCheckAllServices = viewModel::checkAllServices,
                     onCheckSingleService = viewModel::checkSingleService,
+                    onRefreshIpInfo = viewModel::refreshIpInfo,
                     onRefreshInstalledApps = viewModel::refreshInstalledApps,
                     onCycleSplitTunnelMode = viewModel::cycleSplitTunnelMode,
                     onToggleSplitTunnelPackage = viewModel::toggleSplitTunnelPackage

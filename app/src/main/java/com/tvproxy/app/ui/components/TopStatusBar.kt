@@ -64,7 +64,7 @@ fun TopStatusBar(
             )
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = "TVProxy",
+                text = "TVproxy",
                 color = TVProxyColors.TextPrimary,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold

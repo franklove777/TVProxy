@@ -142,6 +142,38 @@ data class ServiceCheckResult(
 )
 
 /**
+ * 出口 / 入口公网 IP 归属与网络信息（对标 Clash Verge / FlClash IP 信息卡片）
+ */
+data class IpEndpointInfo(
+    val ip: String = "",
+    val country: String = "",
+    val countryCode: String = "",
+    val region: String = "",
+    val city: String = "",
+    val isp: String = "",
+    val org: String = "",
+    val asn: String = "",
+    val timezone: String = "",
+    val error: String = ""
+)
+
+data class IpInfoState(
+    val isLoading: Boolean = false,
+    val exitIp: IpEndpointInfo = IpEndpointInfo(),
+    val entryIp: IpEndpointInfo = IpEndpointInfo(),
+    val updatedAtMs: Long = 0L
+)
+
+/**
+ * 实时网速采样点（用于流量统计双曲线图表）
+ */
+data class TrafficSample(
+    val timestampMs: Long,
+    val uploadBps: Long,
+    val downloadBps: Long
+)
+
+/**
  * 顶部状态栏与主屏幕聚合 UI 状态
  */
 data class TVProxyUiState(
@@ -157,7 +189,10 @@ data class TVProxyUiState(
     val nodes: List<ProxyNode> = emptyList(),
     val serviceChecks: List<ServiceCheckResult> = emptyList(),
     val isCheckingServices: Boolean = false,
+    val ipInfo: IpInfoState = IpInfoState(),
     val traffic: TrafficStats = TrafficStats(),
+    val trafficHistory: List<TrafficSample> = emptyList(),
+    val memoryUsageBytes: Long = 0L,
     val connections: ConnectionSummary = ConnectionSummary(),
     val splitTunnelConfig: SplitTunnelConfig = SplitTunnelConfig(),
     val installedApps: List<InstalledAppInfo> = emptyList(),
