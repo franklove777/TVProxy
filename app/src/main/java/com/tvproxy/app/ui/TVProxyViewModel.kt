@@ -128,9 +128,10 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     },
                     onCheckServices = {
                         checkAllServices()
-                    }
+                    },
+                    cacheDir = app.cacheDir
                 )
-                server.start()
+                server.start(30_000, false)
                 lanServer = server
                 val ip = QrCodeGenerator.getLanIpv4Address()
                 _uiState.update {

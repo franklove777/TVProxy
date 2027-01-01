@@ -14,6 +14,7 @@ import com.tvproxy.app.vpn.VpnStateHolder
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * 轻量级局域网 HTTP 配置服务（基于 NanoHTTPD，默认监听 0.0.0.0:8080）。
@@ -36,8 +37,31 @@ class LanConfigServer(
     private val onSelectNode: (String) -> Boolean = { false },
     private val onTestAllDelays: () -> Unit = {},
     private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
-    private val onCheckServices: () -> Unit = {}
+    private val onCheckServices: () -> Unit = {},
+    cacheDir: File? = null
 ) : NanoHTTPD("0.0.0.0", port) {
+
+    init {
+        if (cacheDir != null) {
+            val httpTmpDir = File(cacheDir, "nanohttpd_tmp").apply { mkdirs() }
+            setTempFileManagerFactory(object : TempFileManagerFactory {
+                override fun create(): TempFileManager = object : TempFileManager {
+                    private val tempFiles = mutableListOf<TempFile>()
+
+                    override fun clear() {
+                        tempFiles.forEach { runCatching { it.delete() } }
+                        tempFiles.clear()
+                    }
+
+                    override fun createTempFile(filenameHint: String?): TempFile {
+                        val file = DefaultTempFile(httpTmpDir)
+                        tempFiles.add(file)
+                        return file
+                    }
+                }
+            })
+        }
+    }
 
     override fun serve(session: IHTTPSession): Response {
         val uri = session.uri ?: "/"
@@ -75,12 +99,12 @@ class LanConfigServer(
                 )
             }
             withCors(response)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Error serving $method $uri", e)
             withCors(
                 jsonResponse(
                     Response.Status.INTERNAL_ERROR,
-                    JSONObject().put("error", e.message ?: "Internal server error")
+                    JSONObject().put("ok", false).put("error", e.message ?: "Internal server error")
                 )
             )
         }
@@ -1048,6 +1072,60 @@ class LanConfigServer(
                   text-align: center;
                   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
                 }
+
+                /* Full-screen Live Camera QR Scanner */
+                .qr-overlay {
+                  position: fixed;
+                  inset: 0;
+                  background: #000;
+                  z-index: 90;
+                  display: none;
+                  flex-direction: column;
+                  align-items: center;
+                  justify-content: center;
+                }
+                .qr-overlay.open { display: flex; }
+                .qr-video {
+                  position: absolute;
+                  inset: 0;
+                  width: 100%;
+                  height: 100%;
+                  object-fit: cover;
+                }
+                .qr-frame {
+                  position: relative;
+                  width: 248px;
+                  height: 248px;
+                  border: 2.5px solid #fff;
+                  border-radius: 22px;
+                  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.56);
+                  z-index: 2;
+                }
+                .qr-hint {
+                  position: relative;
+                  z-index: 2;
+                  margin-top: 22px;
+                  color: #fff;
+                  font-size: 14px;
+                  font-weight: 600;
+                  text-align: center;
+                  padding: 0 24px;
+                  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+                }
+                .qr-close-btn {
+                  position: absolute;
+                  top: max(18px, env(safe-area-inset-top));
+                  right: 18px;
+                  z-index: 3;
+                  border: none;
+                  border-radius: 999px;
+                  background: rgba(0, 0, 0, 0.55);
+                  color: #fff;
+                  padding: 10px 18px;
+                  font-size: 14px;
+                  font-weight: 700;
+                  cursor: pointer;
+                }
               </style>
             </head>
             <body>
@@ -1158,14 +1236,6 @@ class LanConfigServer(
                     </div>
                     <div id="serviceGrid" class="node-grid"></div>
                   </div>
-
-                  <div class="card">
-                    <div class="card-title"><span>快捷导入</span></div>
-                    <div class="quick-cta-row">
-                      <button class="btn" onclick="openUrlImportModal()">URL 导入订阅</button>
-                      <button class="btn soft" onclick="triggerQrPick()">识别二维码</button>
-                    </div>
-                  </div>
                 </section>
 
                 <!-- TAB 3: 分流 -->
@@ -1236,9 +1306,17 @@ class LanConfigServer(
                 </button>
               </nav>
 
-              <!-- 隐藏的文件选择器：二维码图片 & 本地配置文件 -->
-              <input id="qrImageInput" type="file" accept="image/*" style="display:none" onchange="handleQrImageSelected(event)" />
+              <!-- 隐藏选择器：直接调用后置摄像头扫码（不打开图库） & 本地配置文件 -->
+              <input id="qrCameraInput" type="file" accept="image/*" capture="environment" style="display:none" onchange="handleQrImageSelected(event)" />
               <input id="localFileInput" type="file" accept=".json,.yaml,.yml,.txt" style="display:none" onchange="handleLocalFileSelected(event)" />
+
+              <!-- 实时摄像头扫码遮罩层 -->
+              <div class="qr-overlay" id="qrScannerOverlay">
+                <button class="qr-close-btn" onclick="stopQrScan()">关闭</button>
+                <video class="qr-video" id="qrVideo" autoplay playsinline muted></video>
+                <div class="qr-frame"></div>
+                <div class="qr-hint" id="qrScanHint">请将订阅二维码对准取景框，自动识别中...</div>
+              </div>
 
               <!-- 底部弹窗：添加订阅方式选择 -->
               <div class="sheet-mask" id="addSheet" onclick="if(event.target===this) closeSheets()">
@@ -1256,13 +1334,13 @@ class LanConfigServer(
                       </div>
                     </button>
 
-                    <button class="method-btn" onclick="triggerQrPick()">
+                    <button class="method-btn" onclick="startQrScan()">
                       <div class="method-icon">
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v6h-6"/></svg>
                       </div>
                       <div>
-                        <div class="method-name">二维码扫描 / 识别导入</div>
-                        <div class="method-desc">直接拍照或从相册选择订阅二维码截图，自动识别并导入</div>
+                        <div class="method-name">摄像头扫码导入</div>
+                        <div class="method-desc">申请相机权限直接扫描订阅二维码，自动识别并同步至 TV</div>
                       </div>
                     </button>
 
@@ -1290,7 +1368,7 @@ class LanConfigServer(
               </div>
 
               <!-- 底部弹窗：URL 订阅导入表单 -->
-              <div class="sheet-mask" id="urlSheet" onclick="if(event.target===this) closeSheets()">
+              <div class="sheet-mask" id="urlSheet" onclick="if(event.target===this) cancelAndCloseUrlSheet()">
                 <div class="sheet">
                   <div class="sheet-handle"></div>
                   <h2 class="sheet-title">URL 订阅导入</h2>
@@ -1298,8 +1376,16 @@ class LanConfigServer(
                   <input class="input" id="subUrlInput" type="url" placeholder="https://..." />
                   <label class="field-label">配置名称（可选，留空自动识别）</label>
                   <input class="input" id="subNameInput" placeholder="例如：主力机场" />
+                  <div id="urlImportFeedback" style="display:none;margin-top:12px;padding:12px 14px;border-radius:14px;background:#fdf0f0;border:1px solid #f2c8c8;font-size:13px;line-height:1.55;color:#7a2224">
+                    <div id="urlImportErrorText" style="margin-bottom:10px"></div>
+                    <div style="display:flex;flex-wrap:wrap;gap:8px">
+                      <button class="btn soft" style="flex:1;min-width:130px;padding:9px 10px;font-size:12px" onclick="tryPhoneRelayImport()">手机直拉推送到 TV</button>
+                      <button class="btn soft" style="flex:1;min-width:130px;padding:9px 10px;font-size:12px" onclick="downloadSubOnPhone()">手机浏览器打开下载</button>
+                      <button class="btn" style="flex:1;min-width:130px;padding:9px 10px;font-size:12px" onclick="triggerLocalFilePick()">选择刚下载的文件导入</button>
+                    </div>
+                  </div>
                   <div style="display:flex;gap:10px;margin-top:16px">
-                    <button class="btn soft" style="flex:0 0 110px" onclick="closeSheets()">取消</button>
+                    <button class="btn soft" id="cancelUrlBtn" style="flex:0 0 110px" onclick="cancelAndCloseUrlSheet()">取消</button>
                     <button class="btn" id="importUrlBtn" onclick="submitUrlImport()">拉取并同步至 TV</button>
                   </div>
                 </div>
@@ -1406,11 +1492,112 @@ class LanConfigServer(
                   document.getElementById('configEditor').value = cfg.config || '';
                 }
 
-                function triggerQrPick() {
-                  closeSheets();
-                  const inp = document.getElementById('qrImageInput');
+                let qrStream = null;
+                let qrScanTimer = null;
+                let qrDecodeInFlight = false;
+
+                function openCameraCaptureFallback() {
+                  const inp = document.getElementById('qrCameraInput');
+                  if (!inp) return;
                   inp.value = '';
                   inp.click();
+                }
+
+                function stopQrScan() {
+                  if (qrScanTimer) {
+                    clearInterval(qrScanTimer);
+                    qrScanTimer = null;
+                  }
+                  qrDecodeInFlight = false;
+                  if (qrStream) {
+                    try { qrStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+                    qrStream = null;
+                  }
+                  const video = document.getElementById('qrVideo');
+                  if (video) video.srcObject = null;
+                  const overlay = document.getElementById('qrScannerOverlay');
+                  if (overlay) overlay.classList.remove('open');
+                }
+
+                async function startQrScan() {
+                  closeSheets();
+                  // 部分手机浏览器在局域网 HTTP 下限制 getUserMedia，直接用 capture="environment" 调起后置摄像头（不进图库）
+                  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+                    openCameraCaptureFallback();
+                    return;
+                  }
+                  try {
+                    const stream = await navigator.mediaDevices.getUserMedia({
+                      video: { facingMode: { ideal: 'environment' } },
+                      audio: false
+                    });
+                    qrStream = stream;
+                    const video = document.getElementById('qrVideo');
+                    const overlay = document.getElementById('qrScannerOverlay');
+                    const hint = document.getElementById('qrScanHint');
+                    video.srcObject = stream;
+                    await video.play();
+                    if (hint) hint.textContent = '请将订阅二维码对准取景框，自动识别中...';
+                    overlay.classList.add('open');
+
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+                    const nativeDetector = ('BarcodeDetector' in window)
+                      ? new BarcodeDetector({ formats: ['qr_code'] })
+                      : null;
+
+                    qrScanTimer = setInterval(async () => {
+                      if (qrDecodeInFlight || !qrStream || video.readyState < 2 || !video.videoWidth) return;
+                      qrDecodeInFlight = true;
+                      try {
+                        let decoded = '';
+                        if (nativeDetector) {
+                          try {
+                            const codes = await nativeDetector.detect(video);
+                            if (codes && codes.length && codes[0].rawValue) {
+                              decoded = codes[0].rawValue.trim();
+                            }
+                          } catch (_) {}
+                        }
+                        if (!decoded) {
+                          const maxEdge = 720;
+                          let w = video.videoWidth, h = video.videoHeight;
+                          if (w > maxEdge || h > maxEdge) {
+                            const r = Math.min(maxEdge / w, maxEdge / h);
+                            w = Math.round(w * r);
+                            h = Math.round(h * r);
+                          }
+                          canvas.width = w;
+                          canvas.height = h;
+                          ctx.drawImage(video, 0, 0, w, h);
+                          const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+                          const res = await fetchWithTimeout('/api/qr/decode', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ imageBase64: dataUrl })
+                          }, 5000);
+                          const data = await res.json();
+                          if (data.ok && data.text) decoded = data.text.trim();
+                        }
+                        if (decoded) {
+                          stopQrScan();
+                          showToast('已扫码识别，请确认导入');
+                          openUrlImportModal(decoded);
+                        }
+                      } catch (_) {
+                      } finally {
+                        qrDecodeInFlight = false;
+                      }
+                    }, 450);
+                  } catch (err) {
+                    stopQrScan();
+                    const name = err && err.name ? err.name : '';
+                    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+                      showToast('未授予相机权限，请在浏览器中允许访问摄像头后重试');
+                    } else {
+                      openCameraCaptureFallback();
+                    }
+                  }
                 }
 
                 function triggerLocalFilePick() {
@@ -1430,10 +1617,10 @@ class LanConfigServer(
                       '<div class="empty-card">' +
                         '<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#726669" stroke-width="1.6"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>' +
                         '<div class="empty-title">还没有订阅配置</div>' +
-                        '<div class="empty-desc">直接粘贴你的 FlClash / Clash / Sing-box 订阅链接，或选择二维码截图识别导入，自动同步到电视。</div>' +
+                        '<div class="empty-desc">直接粘贴你的 FlClash / Clash / Sing-box 订阅链接，或直接摄像头扫码导入，自动同步到电视。</div>' +
                         '<div class="quick-cta-row">' +
                           '<button class="btn" onclick="openUrlImportModal()">URL 订阅导入</button>' +
-                          '<button class="btn soft" onclick="triggerQrPick()">二维码识别</button>' +
+                          '<button class="btn soft" onclick="startQrScan()">扫码导入</button>' +
                         '</div>' +
                       '</div>';
                     return;
@@ -1607,15 +1794,16 @@ class LanConfigServer(
                 async function loadApps(showFeedback) {
                   try {
                     const url = showFeedback ? '/api/apps?refresh=1' : '/api/apps';
-                    const appsResp = await (await fetch(url)).json();
+                    const appsResp = await (await fetchWithTimeout(url, {}, 15000)).json();
                     allApps = appsResp.apps || [];
                     selectedPkgs = new Set(appsResp.selectedPackages || []);
                     setMode(appsResp.mode || 'GLOBAL');
                     renderApps();
                     if (showFeedback) showToast('已刷新电视应用（共 ' + allApps.length + ' 个）');
                   } catch (e) {
+                    const reason = e && e.message ? '（' + escapeHtml(e.message) + '）' : '';
                     document.getElementById('appList').innerHTML =
-                      '<div style="padding:18px;color:#d9383a;text-align:center;font-size:13px">读取应用列表失败，请点击右上角刷新重试</div>';
+                      '<div style="padding:18px;color:#d9383a;text-align:center;font-size:13px">读取应用列表失败' + reason + '，请点击右上角刷新重试</div>';
                   }
                 }
 
@@ -1643,30 +1831,159 @@ class LanConfigServer(
                   loadStatus();
                 }
 
-                async function submitUrlImport() {
+                let urlImportAbortCtrl = null;
+                let urlImportTimer = null;
+
+                async function fetchWithTimeout(resource, options, timeoutMs) {
+                  const opts = Object.assign({}, options || {});
+                  let timer = null;
+                  let localCtrl = null;
+                  if (typeof AbortController !== 'undefined' && !opts.signal) {
+                    localCtrl = new AbortController();
+                    opts.signal = localCtrl.signal;
+                    timer = setTimeout(() => localCtrl.abort(), timeoutMs || 25000);
+                  }
+                  try {
+                    return await fetch(resource, opts);
+                  } finally {
+                    if (timer) clearTimeout(timer);
+                  }
+                }
+
+                function clearUrlImportFeedback() {
+                  const box = document.getElementById('urlImportFeedback');
+                  if (box) box.style.display = 'none';
+                }
+
+                function showUrlImportError(msg) {
+                  const box = document.getElementById('urlImportFeedback');
+                  const txt = document.getElementById('urlImportErrorText');
+                  if (txt) txt.textContent = msg;
+                  if (box) box.style.display = 'block';
+                }
+
+                function cancelAndCloseUrlSheet() {
+                  if (urlImportAbortCtrl) {
+                    try { urlImportAbortCtrl.abort(); } catch (_) {}
+                    urlImportAbortCtrl = null;
+                  }
+                  if (urlImportTimer) {
+                    clearInterval(urlImportTimer);
+                    urlImportTimer = null;
+                  }
+                  clearUrlImportFeedback();
+                  closeSheets();
+                }
+
+                function downloadSubOnPhone() {
+                  const url = document.getElementById('subUrlInput').value.trim();
+                  if (!url) { showToast('请先输入订阅链接'); return; }
+                  window.open(url, '_blank');
+                  showToast('已用手机打开链接，下载完成后点「选择刚下载的文件导入」');
+                }
+
+                async function tryPhoneRelayImport() {
                   const url = document.getElementById('subUrlInput').value.trim();
                   const name = document.getElementById('subNameInput').value.trim();
-                  if (!url) { showToast('请先粘贴订阅链接'); return; }
+                  if (!url) { showToast('请先输入订阅链接'); return; }
                   const btn = document.getElementById('importUrlBtn');
                   btn.disabled = true;
-                  btn.textContent = '正在拉取并解析...';
+                  btn.textContent = '手机拉取中...';
                   try {
-                    const res = await fetch('/api/profiles/import-url', {
+                    const remoteRes = await fetchWithTimeout(url, { method: 'GET' }, 15000);
+                    if (!remoteRes.ok) throw new Error('HTTP ' + remoteRes.status);
+                    const content = await remoteRes.text();
+                    if (!content || !content.trim()) throw new Error('订阅内容为空');
+                    btn.textContent = '正在同步至 TV...';
+                    const res = await fetchWithTimeout('/api/profiles/import-content', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ url, name })
-                    });
+                      body: JSON.stringify({ content, name: name || '手机中转订阅' })
+                    }, 20000);
                     const data = await res.json();
                     showToast(data.message || data.error || '导入完成');
                     if (data.ok) {
                       document.getElementById('subUrlInput').value = '';
                       document.getElementById('subNameInput').value = '';
+                      clearUrlImportFeedback();
                       closeSheets();
                       await Promise.all([loadProfiles(), loadStatus()]);
+                    } else {
+                      showUrlImportError(data.error || 'TV 解析失败');
                     }
                   } catch (e) {
-                    showToast('导入失败：' + e.message);
+                    showUrlImportError('手机浏览器直拉被机场跨域限制（CORS）拦截。请点「手机浏览器打开下载」保存订阅文件，再点「选择刚下载的文件导入」即可 1 秒完成。');
                   } finally {
+                    btn.disabled = false;
+                    btn.textContent = '拉取并同步至 TV';
+                  }
+                }
+
+                async function submitUrlImport() {
+                  const url = document.getElementById('subUrlInput').value.trim();
+                  const name = document.getElementById('subNameInput').value.trim();
+                  if (!url) { showToast('请先粘贴订阅链接'); return; }
+                  clearUrlImportFeedback();
+                  const btn = document.getElementById('importUrlBtn');
+                  btn.disabled = true;
+                  let elapsed = 0;
+                  btn.textContent = '正在拉取并解析... (0s)';
+                  if (urlImportTimer) clearInterval(urlImportTimer);
+                  urlImportTimer = setInterval(() => {
+                    elapsed += 1;
+                    btn.textContent = '正在拉取并解析... (' + elapsed + 's)';
+                  }, 1000);
+
+                  let timeoutHandle = null;
+                  let timedOut = false;
+                  const fetchOpts = {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, name })
+                  };
+                  if (typeof AbortController !== 'undefined') {
+                    urlImportAbortCtrl = new AbortController();
+                    fetchOpts.signal = urlImportAbortCtrl.signal;
+                    timeoutHandle = setTimeout(() => {
+                      timedOut = true;
+                      if (urlImportAbortCtrl) urlImportAbortCtrl.abort();
+                    }, 22000);
+                  }
+
+                  try {
+                    const res = await fetch('/api/profiles/import-url', fetchOpts);
+                    const data = await res.json();
+                    if (data.ok) {
+                      showToast(data.message || '导入成功');
+                      document.getElementById('subUrlInput').value = '';
+                      document.getElementById('subNameInput').value = '';
+                      clearUrlImportFeedback();
+                      closeSheets();
+                      await Promise.all([loadProfiles(), loadStatus()]);
+                    } else {
+                      const errMsg = data.error || '导入失败';
+                      showToast(errMsg);
+                      showUrlImportError(errMsg);
+                    }
+                  } catch (e) {
+                    if (e && e.name === 'AbortError') {
+                      const msg = timedOut
+                        ? '等待电视拉取超时（22 秒）。通常是因为电视尚未开启代理，无法直连该机场订阅域名。请使用下方手机中转或下载导入：'
+                        : '已取消本次拉取';
+                      showToast(msg);
+                      if (timedOut) showUrlImportError(msg);
+                    } else {
+                      const msg = '连接电视失败：' + (e && e.message ? e.message : '网络中断');
+                      showToast(msg);
+                      showUrlImportError(msg);
+                    }
+                  } finally {
+                    if (timeoutHandle) clearTimeout(timeoutHandle);
+                    if (urlImportTimer) {
+                      clearInterval(urlImportTimer);
+                      urlImportTimer = null;
+                    }
+                    urlImportAbortCtrl = null;
                     btn.disabled = false;
                     btn.textContent = '拉取并同步至 TV';
                   }
@@ -1692,11 +2009,11 @@ class LanConfigServer(
                     // 2. 回退到电视端内置 ZXing 解码（零外部依赖，兼容全部浏览器）
                     if (!decodedText) {
                       const dataUrl = await compressImageToDataUrl(file, 1200);
-                      const res = await fetch('/api/qr/decode', {
+                      const res = await fetchWithTimeout('/api/qr/decode', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ imageBase64: dataUrl })
-                      });
+                      }, 20000);
                       const data = await res.json();
                       if (!data.ok) {
                         showToast(data.error || '未识别到二维码');
@@ -1745,89 +2062,120 @@ class LanConfigServer(
                 async function handleLocalFileSelected(e) {
                   const file = e.target.files[0];
                   if (!file) return;
-                  const text = await file.text();
-                  const name = file.name.replace(/\.(json|yaml|yml|txt)$/i, '');
                   showToast('正在解析本地配置...');
-                  const res = await fetch('/api/profiles/import-content', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ content: text, name })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '导入完成');
-                  if (data.ok) await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const text = await file.text();
+                    const name = file.name.replace(/\.(json|yaml|yml|txt)$/i, '');
+                    const res = await fetchWithTimeout('/api/profiles/import-content', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ content: text, name })
+                    }, 25000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '导入完成');
+                    if (data.ok) {
+                      clearUrlImportFeedback();
+                      closeSheets();
+                      await Promise.all([loadProfiles(), loadStatus()]);
+                    }
+                  } catch (err) {
+                    showToast('本地文件导入失败：' + (err && err.message ? err.message : '请求超时'));
+                  }
                 }
 
                 async function selectProfile(id) {
-                  const res = await fetch('/api/profiles/select', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '已切换');
-                  await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const res = await fetchWithTimeout('/api/profiles/select', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ id })
+                    }, 15000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '已切换');
+                    await Promise.all([loadProfiles(), loadStatus()]);
+                  } catch (err) {
+                    showToast('切换失败：' + (err && err.message ? err.message : '请求超时'));
+                  }
                 }
 
                 async function refreshOneProfile(id) {
                   showToast('正在更新订阅...');
-                  const res = await fetch('/api/profiles/refresh', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '更新完成');
-                  await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const res = await fetchWithTimeout('/api/profiles/refresh', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ id })
+                    }, 25000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '更新完成');
+                    await Promise.all([loadProfiles(), loadStatus()]);
+                  } catch (err) {
+                    showToast('更新订阅超时或失败：' + (err && err.message ? err.message : '请检查网络'));
+                  }
                 }
 
                 async function refreshAllProfiles() {
                   showToast('正在更新全部订阅...');
-                  const res = await fetch('/api/profiles/refresh', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ all: true })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '全部更新完成');
-                  await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const res = await fetchWithTimeout('/api/profiles/refresh', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ all: true })
+                    }, 45000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '全部更新完成');
+                    await Promise.all([loadProfiles(), loadStatus()]);
+                  } catch (err) {
+                    showToast('全部更新超时或失败：' + (err && err.message ? err.message : '请检查网络'));
+                  }
                 }
 
                 async function deleteProfile(id) {
                   const name = profileNamesById[id] || '未命名配置';
                   if (!confirm('确认删除订阅「' + name + '」？')) return;
-                  const res = await fetch('/api/profiles/delete', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '已删除');
-                  await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const res = await fetchWithTimeout('/api/profiles/delete', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ id })
+                    }, 15000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '已删除');
+                    await Promise.all([loadProfiles(), loadStatus()]);
+                  } catch (err) {
+                    showToast('删除失败：' + (err && err.message ? err.message : '请求超时'));
+                  }
                 }
 
                 async function saveManualConfig() {
                   const raw = document.getElementById('configEditor').value;
                   if (!raw.trim()) { showToast('配置内容不能为空'); return; }
-                  const res = await fetch('/api/config', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ config: raw })
-                  });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '已保存');
-                  if (data.ok) {
-                    closeSheets();
-                    await Promise.all([loadProfiles(), loadStatus()]);
+                  try {
+                    const res = await fetchWithTimeout('/api/config', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ config: raw })
+                    }, 20000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '已保存');
+                    if (data.ok) {
+                      closeSheets();
+                      await Promise.all([loadProfiles(), loadStatus()]);
+                    }
+                  } catch (err) {
+                    showToast('保存失败：' + (err && err.message ? err.message : '请求超时'));
                   }
                 }
 
+                let filteredAppsCache = [];
+
                 function setMode(mode) {
                   currentMode = mode;
-                  document.querySelectorAll('.mode-item').forEach(el => {
+                  document.querySelectorAll('[data-mode]').forEach(el => {
                     const active = el.dataset.mode === mode;
                     el.classList.toggle('selected', active);
-                    el.querySelector('.mode-check').textContent = active ? '✓' : '';
+                    const chk = el.querySelector('.mode-check');
+                    if (chk) chk.textContent = active ? '✓' : '';
                   });
                 }
 
@@ -1835,25 +2183,27 @@ class LanConfigServer(
                   const kw = document.getElementById('appSearch').value.trim().toLowerCase();
                   document.getElementById('selectedAppCount').textContent = '已选 ' + selectedPkgs.size + ' 个';
                   const list = document.getElementById('appList');
-                  const filtered = allApps.filter(a =>
-                    a.label.toLowerCase().includes(kw) || a.packageName.toLowerCase().includes(kw)
+                  filteredAppsCache = allApps.filter(a =>
+                    (a.label || '').toLowerCase().includes(kw) || (a.packageName || '').toLowerCase().includes(kw)
                   );
-                  if (!filtered.length) {
+                  if (!filteredAppsCache.length) {
                     list.innerHTML = '<div style="padding:18px;color:#726669;text-align:center;font-size:13px">暂无匹配的非系统应用</div>';
                     return;
                   }
-                  list.innerHTML = filtered.map(a => {
+                  list.innerHTML = filteredAppsCache.map((a, idx) => {
                     const checked = selectedPkgs.has(a.packageName) ? 'checked' : '';
                     return '<label class="app-item">' +
                       '<div><div class="app-name">' + escapeHtml(a.label) + '</div>' +
                       '<div class="app-pkg">' + escapeHtml(a.packageName) + '</div></div>' +
-                      '<input type="checkbox" ' + checked + ' onchange="togglePkg(\'' + a.packageName + '\', this.checked)" />' +
+                      '<input type="checkbox" ' + checked + ' onchange="togglePkgByIndex(' + idx + ', this.checked)" />' +
                       '</label>';
                   }).join('');
                 }
 
-                function togglePkg(pkg, checked) {
-                  if (checked) selectedPkgs.add(pkg); else selectedPkgs.delete(pkg);
+                function togglePkgByIndex(idx, checked) {
+                  const app = filteredAppsCache[idx];
+                  if (!app) return;
+                  if (checked) selectedPkgs.add(app.packageName); else selectedPkgs.delete(app.packageName);
                   document.getElementById('selectedAppCount').textContent = '已选 ' + selectedPkgs.size + ' 个';
                 }
 

@@ -71,7 +71,7 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
                   { "type": "https", "tag": "dns_remote", "server": "1.1.1.1", "detour": "PROXY" },
                   { "type": "udp", "tag": "dns_local", "server": "223.5.5.5" }
                 ],
-                "final": "dns_remote"
+                "final": "dns_local"
               },
               "inbounds": [
                 {

@@ -9,13 +9,20 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.tvproxy.app.model.OutboundMode
 import com.tvproxy.app.model.ProxyNode
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 data class SubscriptionFetchResult(
     val rawContent: String,
@@ -48,12 +55,27 @@ data class LocalNodesPreview(
  */
 object SubscriptionConverter {
 
+    /**
+     * Android TV 上 IPv6 往往不可达或黑洞，优先尝试 IPv4 可避免单次连接白等 10+ 秒。
+     */
+    private val ipv4FirstDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addresses = Dns.SYSTEM.lookup(hostname)
+            return addresses.sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .dns(ipv4FirstDns)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private const val MAX_SUBSCRIPTION_BYTES = 12 * 1024 * 1024L
 
     fun fetchSubscriptionUrl(url: String, preferClashYaml: Boolean = false): Result<SubscriptionFetchResult> {
         return runCatching {
@@ -81,13 +103,17 @@ object SubscriptionConverter {
                 try {
                     httpClient.newCall(request).execute().use { response ->
                         if (response.code == 403 || response.code == 400 || response.code == 406) {
-                            lastError = IllegalStateException("拉取订阅失败：HTTP ${response.code}")
+                            lastError = IllegalStateException("订阅服务器拒绝了请求：HTTP ${response.code}")
                             return@use
                         }
                         if (!response.isSuccessful) {
                             throw IllegalStateException("拉取订阅失败：HTTP ${response.code}")
                         }
-                        val body = response.body?.string().orEmpty().trim()
+                        val contentLength = response.body?.contentLength() ?: -1L
+                        if (contentLength > MAX_SUBSCRIPTION_BYTES) {
+                            throw IllegalStateException("订阅内容过大（超过 12 MB），请确认输入的是订阅链接而非大文件")
+                        }
+                        val body = response.peekBody(MAX_SUBSCRIPTION_BYTES).string().trim()
                         if (body.isBlank()) {
                             lastError = IllegalStateException("订阅内容为空，请检查链接是否有效或已过期")
                             return@use
@@ -112,15 +138,30 @@ object SubscriptionConverter {
                             expireEpochSec = expireSec
                         )
                     }
+                } catch (e: UnknownHostException) {
+                    throw IllegalStateException(
+                        "电视无法解析该订阅域名（DNS 失败），可能机场域名需代理访问。请先用手机下载订阅文件后点击「选择本地文件导入」。",
+                        e
+                    )
+                } catch (e: SocketTimeoutException) {
+                    throw IllegalStateException(
+                        "电视直连订阅超时（15 秒无响应），常见原因是该机场域名需翻墙访问或电视网络受阻。请点击下方「手机下载后导入」。",
+                        e
+                    )
+                } catch (e: SSLException) {
+                    throw IllegalStateException(
+                        "电视 HTTPS 握手失败（${e.message ?: "TLS 异常"}），可能受网络拦截或电视系统证书限制。请点击下方「手机下载后导入」。",
+                        e
+                    )
+                } catch (e: IOException) {
+                    val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                    throw IllegalStateException(
+                        "电视直连订阅失败（$detail），可能机场域名在电视直连环境下不可达。请点击下方「手机下载后导入」。",
+                        e
+                    )
                 } catch (e: Exception) {
                     lastError = e
-                    val msg = e.message.orEmpty().lowercase()
-                    if (msg.contains("timeout") || msg.contains("failed to connect") || msg.contains("unable to resolve")) {
-                        throw IllegalStateException(
-                            "电视直连订阅地址失败（可能该机场域名需翻墙访问）。请先用手机浏览器下载订阅文件后选择「导入本地文件」，或在电视开启代理后再刷新。",
-                            e
-                        )
-                    }
+                    throw e
                 }
             }
             throw (lastError ?: IllegalStateException("订阅拉取失败，请检查链接是否有效"))
