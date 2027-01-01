@@ -34,7 +34,7 @@ class LanConfigServer(
     private val onConfigUpdated: () -> Unit,
     private val onSplitTunnelUpdated: (SplitTunnelConfig) -> Unit,
     private val onOutboundModeUpdated: (OutboundMode) -> Unit = {},
-    private val onSelectNode: (String) -> Boolean = { false },
+    private val onSelectNode: (String?, String) -> Pair<Boolean, String> = { _, _ -> false to "不支持切换节点" },
     private val onTestAllDelays: () -> Unit = {},
     private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
     private val onCheckServices: () -> Unit = {},
@@ -508,6 +508,29 @@ class LanConfigServer(
                 )
             }
         }
+        val groupsArr = JSONArray().apply {
+            ui.proxyGroups.forEach { group ->
+                val membersArr = JSONArray().apply {
+                    group.nodes.forEach { node ->
+                        put(
+                            JSONObject()
+                                .put("name", node.name)
+                                .put("type", node.type)
+                                .put("delayMs", node.delayMs ?: JSONObject.NULL)
+                                .put("isSelected", node.isSelected)
+                                .put("isTesting", node.isTesting)
+                        )
+                    }
+                }
+                put(
+                    JSONObject()
+                        .put("name", group.name)
+                        .put("type", group.type)
+                        .put("selectedNode", group.selectedNode)
+                        .put("nodes", membersArr)
+                )
+            }
+        }
         return jsonResponse(
             Response.Status.OK,
             JSONObject()
@@ -516,25 +539,27 @@ class LanConfigServer(
                 .put("isTestingAllDelays", ui.isTestingAllDelays)
                 .put("vpnState", ui.vpnState.name)
                 .put("nodes", arr)
+                .put("groups", groupsArr)
         )
     }
 
     private fun handleSelectNode(session: IHTTPSession): Response {
         val obj = JSONObject(readRequestBody(session))
         val name = obj.optString("name").trim()
+        val group = obj.optString("group").trim().ifBlank { null }
         if (name.isBlank()) {
             return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("ok", false).put("error", "缺少节点名称"))
         }
-        val ok = onSelectNode(name)
+        val (ok, message) = onSelectNode(group, name)
         return if (ok) {
             jsonResponse(
                 Response.Status.OK,
-                JSONObject().put("ok", true).put("message", "已切换至节点「$name」")
+                JSONObject().put("ok", true).put("message", message)
             )
         } else {
             jsonResponse(
-                Response.Status.NOT_FOUND,
-                JSONObject().put("ok", false).put("error", "未找到节点「$name」")
+                Response.Status.BAD_REQUEST,
+                JSONObject().put("ok", false).put("error", message)
             )
         }
     }
@@ -923,7 +948,34 @@ class LanConfigServer(
                 .app-pkg { font-size: 11px; color: var(--muted); word-break: break-all; }
                 .app-item input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent-btn); }
 
-                /* Node grid (FlClash Proxy tab style) */
+                /* Node grid & Airport Group Tabs (FlClash Proxy tab style) */
+                .group-tabs {
+                  display: flex;
+                  gap: 8px;
+                  overflow-x: auto;
+                  padding-bottom: 10px;
+                  margin-bottom: 2px;
+                  -webkit-overflow-scrolling: touch;
+                  scrollbar-width: none;
+                }
+                .group-tabs::-webkit-scrollbar { display: none; }
+                .group-tab {
+                  flex: 0 0 auto;
+                  border: 1.5px solid var(--border);
+                  background: var(--card);
+                  color: var(--muted);
+                  border-radius: 999px;
+                  padding: 7px 14px;
+                  font-size: 13px;
+                  font-weight: 600;
+                  cursor: pointer;
+                  white-space: nowrap;
+                }
+                .group-tab.active {
+                  background: var(--pill);
+                  border-color: var(--border-active);
+                  color: var(--ink);
+                }
                 .node-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
                 .node-card {
                   background: var(--card);
@@ -1159,6 +1211,7 @@ class LanConfigServer(
                       </button>
                     </div>
                   </div>
+                  <div id="proxyGroupTabs" class="group-tabs" style="display:none"></div>
                   <div class="card" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between">
                     <div>
                       <div style="font-size:15px;font-weight:700" id="proxyGroupTitle">PROXY</div>
@@ -1692,16 +1745,40 @@ class LanConfigServer(
                   renderOutboundMode(s.outboundMode || 'rule');
                 }
 
+                let cachedGroups = [];
+                let activePhoneGroupName = '';
                 let cachedNodes = [];
+                let latestTestingFlag = false;
 
-                async function loadNodes() {
-                  const data = await (await fetch('/api/nodes')).json();
-                  const nodes = data.nodes || [];
+                function renderActivePhoneGroup() {
+                  const tabsEl = document.getElementById('proxyGroupTabs');
+                  if (tabsEl) {
+                    if (cachedGroups.length > 1) {
+                      tabsEl.style.display = 'flex';
+                      tabsEl.innerHTML = cachedGroups.map((g, idx) =>
+                        '<button class="group-tab ' + (g.name === activePhoneGroupName ? 'active' : '') + '" onclick="switchPhoneGroupByIndex(' + idx + ')">' +
+                          escapeHtml(g.name) + ' (' + (g.nodes ? g.nodes.length : 0) + ')' +
+                        '</button>'
+                      ).join('');
+                    } else {
+                      tabsEl.style.display = 'none';
+                    }
+                  }
+
+                  const activeGroup = cachedGroups.find(g => g.name === activePhoneGroupName) || cachedGroups[0];
+                  const nodes = activeGroup ? (activeGroup.nodes || []) : cachedNodes;
                   cachedNodes = nodes;
-                  document.getElementById('proxyGroupTitle').textContent = data.groupName || 'PROXY';
+
+                  const groupTitle = activeGroup ? activeGroup.name : 'PROXY';
+                  const groupType = activeGroup ? (activeGroup.type || 'Selector') : 'Selector';
+                  const isAuto = groupType.toLowerCase() !== 'selector';
+                  const selectedName = activeGroup ? (activeGroup.selectedNode || '未选择') : '未选择';
+
+                  document.getElementById('proxyGroupTitle').textContent = groupTitle + (isAuto ? ' · 自动选优' : '');
                   document.getElementById('proxySelectedHint').textContent =
-                    '当前：' + (data.selectedNode || '未选择') + (data.isTestingAllDelays ? '（测速中...）' : '');
-                  document.getElementById('proxyCountChip').textContent = nodes.length + ' 节点';
+                    '当前：' + selectedName + (latestTestingFlag ? '（测速中...）' : '');
+                  document.getElementById('proxyCountChip').textContent = nodes.length + ' 项';
+
                   const grid = document.getElementById('nodeGrid');
                   if (!nodes.length) {
                     grid.innerHTML = '<div class="empty-card" style="grid-column:1 / -1"><div class="empty-title">暂无节点</div><div class="empty-desc">请先在「配置」页导入订阅链接或二维码</div></div>';
@@ -1729,14 +1806,39 @@ class LanConfigServer(
                   }).join('');
                 }
 
+                function switchPhoneGroupByIndex(idx) {
+                  const g = cachedGroups[idx];
+                  if (!g) return;
+                  activePhoneGroupName = g.name;
+                  renderActivePhoneGroup();
+                }
+
+                async function loadNodes() {
+                  const data = await (await fetch('/api/nodes')).json();
+                  latestTestingFlag = !!data.isTestingAllDelays;
+                  const groups = data.groups && data.groups.length
+                    ? data.groups
+                    : [{
+                        name: data.groupName || 'PROXY',
+                        type: 'Selector',
+                        selectedNode: data.selectedNode || '未选择',
+                        nodes: data.nodes || []
+                      }];
+                  cachedGroups = groups;
+                  if (!activePhoneGroupName || !cachedGroups.some(g => g.name === activePhoneGroupName)) {
+                    activePhoneGroupName = data.groupName || (cachedGroups[0] ? cachedGroups[0].name : 'PROXY');
+                  }
+                  renderActivePhoneGroup();
+                }
+
                 async function selectNodeByIndex(idx) {
                   const node = cachedNodes[idx];
                   if (!node) return;
-                  const res = await fetch('/api/nodes/select', {
+                  const res = await fetchWithTimeout('/api/nodes/select', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name: node.name })
-                  });
+                    body: JSON.stringify({ group: activePhoneGroupName, name: node.name })
+                  }, 15000);
                   const data = await res.json();
                   showToast(data.message || data.error || '已切换节点');
                   await Promise.all([loadNodes(), loadStatus()]);

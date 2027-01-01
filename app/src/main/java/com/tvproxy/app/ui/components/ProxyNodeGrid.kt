@@ -14,12 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -34,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import com.tvproxy.app.BuildConfig
+import com.tvproxy.app.model.ProxyGroup
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.VpnState
 import com.tvproxy.app.ui.theme.TVProxyColors
@@ -58,9 +62,23 @@ fun ProxyNodeGrid(
     masterSwitchFocusRequester: FocusRequester,
     onSelectNode: (ProxyNode) -> Unit,
     modifier: Modifier = Modifier,
+    proxyGroups: List<ProxyGroup> = emptyList(),
+    onSelectGroup: (String) -> Unit = {},
     topFocusRequester: FocusRequester? = null,
     activeProfileName: String = "默认配置"
 ) {
+    val showGroupTabs = proxyGroups.size > 1
+    val groupTabRequesters = remember(proxyGroups.map { it.name }) {
+        proxyGroups.associate { it.name to FocusRequester() }
+    }
+    val activeTabFocusRequester = if (showGroupTabs) {
+        groupTabRequesters[groupName] ?: groupTabRequesters[proxyGroups.first().name]
+    } else {
+        null
+    }
+    val currentGroupObj = proxyGroups.firstOrNull { it.name == groupName }
+    val isAutoGroup = currentGroupObj != null && !currentGroupObj.type.equals("Selector", ignoreCase = true)
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -74,20 +92,97 @@ fun ProxyNodeGrid(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = "代理节点 · $groupName",
+                    color = TVProxyColors.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isAutoGroup) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(TVProxyColors.PillBackground)
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "自动选优",
+                            color = TVProxyColors.AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
             Text(
-                text = "代理节点 · $groupName",
-                color = TVProxyColors.TextPrimary,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "订阅：$activeProfileName · 共 ${nodes.size} 个节点",
+                text = "订阅：$activeProfileName · 共 ${nodes.size} 项",
                 color = TVProxyColors.TextSecondary,
                 fontSize = 13.sp
             )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        if (showGroupTabs) {
+            Spacer(modifier = Modifier.height(10.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 2.dp)
+            ) {
+                rowItemsIndexed(
+                    items = proxyGroups,
+                    key = { index, item -> "${index}_${item.name}" }
+                ) { index, group ->
+                    val isCurrent = group.name == groupName
+                    val requester = groupTabRequesters[group.name] ?: FocusRequester()
+                    val isFirst = index == 0
+                    val isLast = index == proxyGroups.lastIndex
+
+                    FocusableTvCard(
+                        onClick = { onSelectGroup(group.name) },
+                        isActive = isCurrent,
+                        cornerRadius = 12.dp,
+                        modifier = Modifier
+                            .height(36.dp)
+                            .focusRequester(requester)
+                            .focusProperties {
+                                up = topFocusRequester ?: FocusRequester.Cancel
+                                down = if (nodes.isNotEmpty()) firstNodeFocusRequester else FocusRequester.Cancel
+                                if (isFirst) left = masterSwitchFocusRequester
+                                if (isLast) right = FocusRequester.Cancel
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = group.name,
+                                color = if (isCurrent) TVProxyColors.TextPrimary else TVProxyColors.TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "${group.nodes.size}",
+                                color = TVProxyColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         if (nodes.isEmpty()) {
             Box(
@@ -137,7 +232,7 @@ fun ProxyNodeGrid(
                         .height(104.dp)
                         .focusProperties {
                             if (isFirstRow) {
-                                up = topFocusRequester ?: FocusRequester.Cancel
+                                up = activeTabFocusRequester ?: topFocusRequester ?: FocusRequester.Cancel
                             }
                             if (isLeftColumn) {
                                 left = masterSwitchFocusRequester

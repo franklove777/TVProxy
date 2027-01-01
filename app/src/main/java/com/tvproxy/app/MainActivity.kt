@@ -55,7 +55,8 @@ class MainActivity : ComponentActivity() {
                 TVProxyHomeScreen(
                     uiState = uiState,
                     onToggleVpn = { handleToggleVpn(uiState.vpnState) },
-                    onSelectNode = viewModel::selectNode,
+                    onSelectNode = { node -> viewModel.selectNode(node) },
+                    onSelectGroup = viewModel::selectGroup,
                     onTestAllDelays = viewModel::testAllNodesDelay,
                     onOpenQrDialog = viewModel::openQrDialog,
                     onDismissQrDialog = viewModel::dismissQrDialog,

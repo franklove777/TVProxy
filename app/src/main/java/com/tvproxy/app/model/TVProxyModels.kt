@@ -81,6 +81,16 @@ data class ProxyNode(
 )
 
 /**
+ * 代理策略组（对应机场订阅的 proxy-groups 分类，如 节点选择 / 自动选择 / 香港节点 / 流媒体 等）
+ */
+data class ProxyGroup(
+    val name: String,
+    val type: String = "Selector",
+    val selectedNode: String = "未选择",
+    val nodes: List<ProxyNode> = emptyList()
+)
+
+/**
  * 实时网速数据（来自 ws://127.0.0.1:9090/traffic）
  */
 data class TrafficStats(
@@ -139,6 +149,7 @@ data class TVProxyUiState(
     val statusMessage: String = "代理未启动",
     val activeGroupName: String = "PROXY",
     val selectedNodeName: String = "未选择",
+    val proxyGroups: List<ProxyGroup> = emptyList(),
     val activeProfileName: String = "默认配置",
     val profiles: List<SubscriptionProfile> = emptyList(),
     val activeProfileId: String? = null,

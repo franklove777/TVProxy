@@ -8,6 +8,7 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.tvproxy.app.model.OutboundMode
+import com.tvproxy.app.model.ProxyGroup
 import com.tvproxy.app.model.ProxyNode
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -41,7 +42,27 @@ data class ConvertedConfigResult(
 data class LocalNodesPreview(
     val groupName: String = "PROXY",
     val selectedNode: String = "未选择",
-    val nodes: List<ProxyNode> = emptyList()
+    val nodes: List<ProxyNode> = emptyList(),
+    val groups: List<ProxyGroup> = emptyList()
+)
+
+private data class ClashProxyGroupDef(
+    val name: String,
+    val type: String,
+    val proxies: List<String>,
+    val includeAll: Boolean = false,
+    val filter: String = "",
+    val excludeFilter: String = "",
+    val url: String = "",
+    val intervalSec: Int = 300,
+    val tolerance: Int = 50
+)
+
+private data class RawSingBoxGroup(
+    val tag: String,
+    val type: String,
+    val defaultTag: String,
+    val members: List<String>
 )
 
 /**
@@ -237,17 +258,19 @@ object SubscriptionConverter {
                 )
             }
 
-            // 2. Clash / FlClash YAML（包含 proxies: 段）
+            // 2. Clash / FlClash YAML（包含 proxies: 段，保留机场 proxy-groups 分类）
             if (looksLikeClashYaml(trimmed)) {
                 val proxyOutbounds = parseClashYamlToSingBoxOutbounds(trimmed)
                 require(proxyOutbounds.isNotEmpty()) {
                     "已识别为 Clash 订阅，但未解析到受支持的节点（支持 SS / VMess / VLESS / Trojan / Hysteria2 / Socks5 / HTTP）"
                 }
-                val config = buildSingBoxConfigFromOutbounds(proxyOutbounds)
+                val clashGroups = extractClashProxyGroups(trimmed)
+                val config = buildSingBoxConfigFromOutbounds(proxyOutbounds, clashGroups)
+                val groupNote = if (clashGroups.isNotEmpty()) "（保留 ${clashGroups.size} 个策略分组）" else ""
                 return@runCatching ConvertedConfigResult(
                     configContent = config.toString(2),
                     nodeCount = proxyOutbounds.size,
-                    sourceFormat = "Clash YAML 自动转换"
+                    sourceFormat = "Clash YAML 自动转换$groupNote"
                 )
             }
 
@@ -279,15 +302,49 @@ object SubscriptionConverter {
 
         if (targetFormat.equals("yaml", ignoreCase = true) || (!trimmed.startsWith("{") && looksLikeClashYaml(trimmed))) {
             val proxyMaps = extractClashProxyMaps(trimmed)
-            val nodes = proxyMaps.mapIndexedNotNull { idx, map ->
+            val typeByName = mutableMapOf<String, String>()
+            val allNodes = proxyMaps.mapIndexedNotNull { idx, map ->
                 val name = map.str("name").ifBlank { return@mapIndexedNotNull null }
                 val type = map.str("type").ifBlank { "Proxy" }
+                typeByName[name] = type
                 ProxyNode(name = name, type = type, isSelected = idx == 0)
             }
+            val clashGroups = extractClashProxyGroups(trimmed)
+            val groups = if (clashGroups.isNotEmpty()) {
+                val groupTypeMap = clashGroups.associate { it.name to clashGroupDisplayType(it.type) }
+                clashGroups.mapNotNull { def ->
+                    val members = resolvePreviewClashGroupMembers(def, allNodes.map { it.name }, groupTypeMap.keys)
+                    if (members.isEmpty()) return@mapNotNull null
+                    val selected = members.first()
+                    ProxyGroup(
+                        name = def.name,
+                        type = clashGroupDisplayType(def.type),
+                        selectedNode = selected,
+                        nodes = members.map { memberName ->
+                            ProxyNode(
+                                name = memberName,
+                                type = groupTypeMap[memberName] ?: typeByName[memberName] ?: if (memberName == "direct") "Direct" else "Proxy",
+                                isSelected = memberName == selected
+                            )
+                        }
+                    )
+                }
+            } else {
+                listOf(
+                    ProxyGroup(
+                        name = "PROXY",
+                        type = "Selector",
+                        selectedNode = allNodes.firstOrNull()?.name ?: "未选择",
+                        nodes = allNodes
+                    )
+                )
+            }
+            val primary = groups.firstOrNull()
             return LocalNodesPreview(
-                groupName = "PROXY",
-                selectedNode = nodes.firstOrNull()?.name ?: "未选择",
-                nodes = nodes
+                groupName = primary?.name ?: "PROXY",
+                selectedNode = primary?.selectedNode ?: "未选择",
+                nodes = primary?.nodes ?: allNodes,
+                groups = groups
             )
         }
 
@@ -298,8 +355,7 @@ object SubscriptionConverter {
             val typeByTag = mutableMapOf<String, String>()
             val allProxyTags = mutableListOf<String>()
 
-            // 记录所有 selector：tag -> (default, members)，稍后按主组优先级选择
-            val selectors = mutableListOf<Triple<String, String, List<String>>>()
+            val rawGroups = mutableListOf<RawSingBoxGroup>()
 
             for (i in 0 until outbounds.length()) {
                 val obj = outbounds.optJSONObject(i) ?: continue
@@ -308,56 +364,98 @@ object SubscriptionConverter {
                 val lowerType = type.lowercase()
                 if (tag.isBlank()) continue
 
-                typeByTag[tag] = type.ifBlank { "Proxy" }
+                typeByTag[tag] = when (lowerType) {
+                    "selector" -> "Selector"
+                    "urltest" -> "URLTest"
+                    "direct" -> "Direct"
+                    else -> type.ifBlank { "Proxy" }
+                }
 
-                if (lowerType == "selector") {
+                if (lowerType == "selector" || lowerType == "urltest") {
                     val members = mutableListOf<String>()
                     val membersArray = obj.optJSONArray("outbounds")
                     if (membersArray != null) {
                         for (j in 0 until membersArray.length()) {
                             val memberTag = membersArray.optString(j).trim()
-                            if (memberTag.isNotBlank() &&
-                                !memberTag.equals("direct", ignoreCase = true) &&
-                                !memberTag.equals("block", ignoreCase = true)
-                            ) {
+                            if (memberTag.isNotBlank() && !memberTag.equals("block", ignoreCase = true)) {
                                 members.add(memberTag)
                             }
                         }
                     }
-                    selectors.add(Triple(tag, obj.optString("default").trim(), members))
+                    rawGroups.add(
+                        RawSingBoxGroup(
+                            tag = tag,
+                            type = if (lowerType == "urltest") "URLTest" else "Selector",
+                            defaultTag = obj.optString("default").trim(),
+                            members = members.distinct()
+                        )
+                    )
                 } else if (lowerType !in nonNodeTypes) {
                     allProxyTags.add(tag)
                 }
             }
 
-            // 与 ClashApiClient.findPrimarySelectorGroup 保持一致，优先常见主策略组名
-            val preferredGroupNames = listOf("PROXY", "Proxy", "select", "节点选择", "GLOBAL")
-            val primarySelector = preferredGroupNames.firstNotNullOfOrNull { name ->
-                selectors.firstOrNull { it.first == name && it.third.isNotEmpty() }
-            } ?: selectors.firstOrNull { it.third.isNotEmpty() } ?: selectors.firstOrNull()
+            val previewGroups = rawGroups
+                .filter { it.members.isNotEmpty() }
+                .map { g ->
+                    val visibleMembers = if (g.members.size > 1) {
+                        g.members
+                    } else {
+                        g.members
+                    }
+                    val selected = when {
+                        g.defaultTag.isNotBlank() && g.defaultTag in visibleMembers -> g.defaultTag
+                        visibleMembers.isNotEmpty() -> visibleMembers.first()
+                        else -> "未选择"
+                    }
+                    ProxyGroup(
+                        name = g.tag,
+                        type = g.type,
+                        selectedNode = selected,
+                        nodes = visibleMembers.map { memberTag ->
+                            ProxyNode(
+                                name = memberTag,
+                                type = typeByTag[memberTag] ?: "Proxy",
+                                isSelected = memberTag == selected
+                            )
+                        }
+                    )
+                }
 
-            val selectorGroupName = primarySelector?.first ?: "PROXY"
-            val selectorDefault = primarySelector?.second.orEmpty()
-            val selectorMembers = primarySelector?.third.orEmpty()
-
-            val orderedTags = (if (selectorMembers.isNotEmpty()) selectorMembers else allProxyTags).distinct()
-            val effectiveSelected = when {
-                selectorDefault.isNotBlank() && selectorDefault in orderedTags -> selectorDefault
-                orderedTags.isNotEmpty() -> orderedTags.first()
-                else -> "未选择"
-            }
-
-            val nodes = orderedTags.map { tag ->
-                ProxyNode(
-                    name = tag,
-                    type = typeByTag[tag] ?: "Proxy",
-                    isSelected = tag == effectiveSelected
+            val finalGroups = if (previewGroups.isNotEmpty()) {
+                previewGroups
+            } else if (allProxyTags.isNotEmpty()) {
+                val selected = allProxyTags.first()
+                listOf(
+                    ProxyGroup(
+                        name = "PROXY",
+                        type = "Selector",
+                        selectedNode = selected,
+                        nodes = allProxyTags.distinct().map { tag ->
+                            ProxyNode(
+                                name = tag,
+                                type = typeByTag[tag] ?: "Proxy",
+                                isSelected = tag == selected
+                            )
+                        }
+                    )
                 )
+            } else {
+                emptyList()
             }
+
+            // 优先匹配常见主策略组，否则保持配置中的第一个 Selector 分组
+            val preferredGroupNames = listOf("PROXY", "Proxy", "select", "节点选择", "🚀 节点选择", "🔰 节点选择", "GLOBAL")
+            val primaryGroup = preferredGroupNames.firstNotNullOfOrNull { name ->
+                finalGroups.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            } ?: finalGroups.firstOrNull { it.type.equals("Selector", ignoreCase = true) }
+                ?: finalGroups.firstOrNull()
+
             LocalNodesPreview(
-                groupName = selectorGroupName,
-                selectedNode = effectiveSelected,
-                nodes = nodes
+                groupName = primaryGroup?.name ?: "PROXY",
+                selectedNode = primaryGroup?.selectedNode ?: "未选择",
+                nodes = primaryGroup?.nodes ?: emptyList(),
+                groups = finalGroups
             )
         }.getOrDefault(LocalNodesPreview())
     }
@@ -495,13 +593,18 @@ object SubscriptionConverter {
         put("stack", "gvisor")
     }
 
-    private fun buildSingBoxConfigFromOutbounds(proxyOutbounds: List<JSONObject>): JSONObject {
+    private fun buildSingBoxConfigFromOutbounds(
+        proxyOutbounds: List<JSONObject>,
+        clashGroups: List<ClashProxyGroupDef> = emptyList()
+    ): JSONObject {
         val uniqueOutbounds = mutableListOf<JSONObject>()
-        val usedTags = mutableSetOf("PROXY", "direct", "block", "dns-out")
+        val usedTags = mutableSetOf("direct", "block", "dns-out")
         val proxyTags = mutableListOf<String>()
+        val originalNameToTag = mutableMapOf<String, String>()
 
         proxyOutbounds.forEach { outbound ->
-            var tag = outbound.optString("tag").trim().ifBlank { "节点" }
+            val originalName = outbound.optString("tag").trim().ifBlank { "节点" }
+            var tag = originalName
             if (tag in usedTags) {
                 var idx = 2
                 while ("$tag #$idx" in usedTags) idx++
@@ -510,16 +613,40 @@ object SubscriptionConverter {
             }
             usedTags.add(tag)
             proxyTags.add(tag)
+            originalNameToTag.putIfAbsent(originalName, tag)
             uniqueOutbounds.add(outbound)
         }
 
-        val selectorOutbounds = JSONArray().apply {
-            proxyTags.forEach { put(it) }
-            put("direct")
-        }
+        // 将机场 YAML 中的 proxy-groups 映射为 Sing-box selector / urltest，保留原始分类结构
+        val builtGroupOutbounds = buildSingBoxGroupsFromClash(
+            clashGroups = clashGroups,
+            proxyTags = proxyTags,
+            originalNameToTag = originalNameToTag,
+            usedTags = usedTags
+        )
 
-        val allOutbounds = JSONArray().apply {
-            put(
+        val primaryGroupTag: String
+        val allOutbounds = JSONArray()
+
+        if (builtGroupOutbounds.isNotEmpty()) {
+            val preferredNames = listOf("PROXY", "Proxy", "节点选择", "🚀 节点选择", "🔰 节点选择", "手动切换", "选择节点")
+            primaryGroupTag = preferredNames.firstNotNullOfOrNull { pref ->
+                builtGroupOutbounds.firstOrNull {
+                    it.optString("type") == "selector" && it.optString("tag").equals(pref, ignoreCase = true)
+                }?.optString("tag")
+            } ?: builtGroupOutbounds.firstOrNull { it.optString("type") == "selector" }?.optString("tag")
+                ?: builtGroupOutbounds.first().optString("tag")
+
+            builtGroupOutbounds.forEach { allOutbounds.put(it) }
+            uniqueOutbounds.forEach { allOutbounds.put(it) }
+            allOutbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+        } else {
+            primaryGroupTag = "PROXY"
+            val selectorOutbounds = JSONArray().apply {
+                proxyTags.forEach { put(it) }
+                put("direct")
+            }
+            allOutbounds.put(
                 JSONObject().apply {
                     put("type", "selector")
                     put("tag", "PROXY")
@@ -527,8 +654,8 @@ object SubscriptionConverter {
                     put("default", proxyTags.firstOrNull() ?: "direct")
                 }
             )
-            uniqueOutbounds.forEach { put(it) }
-            put(JSONObject().put("type", "direct").put("tag", "direct"))
+            uniqueOutbounds.forEach { allOutbounds.put(it) }
+            allOutbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
         }
 
         val domesticSuffixes = JSONArray().apply {
@@ -552,7 +679,7 @@ object SubscriptionConverter {
                                     .put("type", "https")
                                     .put("tag", "dns_remote")
                                     .put("server", "1.1.1.1")
-                                    .put("detour", "PROXY")
+                                    .put("detour", primaryGroupTag)
                             )
                             put(
                                 JSONObject()
@@ -604,7 +731,7 @@ object SubscriptionConverter {
                             put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
                             put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
                             put(JSONObject().put("clash_mode", "direct").put("outbound", "direct"))
-                            put(JSONObject().put("clash_mode", "global").put("outbound", "PROXY"))
+                            put(JSONObject().put("clash_mode", "global").put("outbound", primaryGroupTag))
                             put(
                                 JSONObject()
                                     .put("domain_suffix", domesticSuffixes)
@@ -612,7 +739,7 @@ object SubscriptionConverter {
                             )
                         }
                     )
-                    put("final", "PROXY")
+                    put("final", primaryGroupTag)
                 }
             )
             put(
@@ -625,6 +752,341 @@ object SubscriptionConverter {
                 )
             )
         }
+    }
+
+    private fun buildSingBoxGroupsFromClash(
+        clashGroups: List<ClashProxyGroupDef>,
+        proxyTags: List<String>,
+        originalNameToTag: Map<String, String>,
+        usedTags: MutableSet<String>
+    ): List<JSONObject> {
+        if (clashGroups.isEmpty()) return emptyList()
+
+        // 1. 为每个机场分组分配唯一合法 tag
+        val groupDefs = mutableListOf<Pair<String, ClashProxyGroupDef>>()
+        val groupNameToTag = linkedMapOf<String, String>()
+        clashGroups.forEach { def ->
+            val rawName = def.name.trim()
+            if (rawName.isBlank() || rawName.equals("GLOBAL", ignoreCase = true)) return@forEach
+            if (rawName in groupNameToTag) return@forEach
+            var tag = rawName
+            if (tag in usedTags) {
+                var idx = 2
+                while ("$tag #$idx" in usedTags) idx++
+                tag = "$tag #$idx"
+            }
+            usedTags.add(tag)
+            groupNameToTag[rawName] = tag
+            groupDefs.add(tag to def)
+        }
+        if (groupDefs.isEmpty()) return emptyList()
+
+        // 2. 解析各分组成员列表（支持显式 proxies 与 include-all / filter / exclude-filter）
+        val resolvedMembers = linkedMapOf<String, MutableList<String>>()
+        for ((groupTag, def) in groupDefs) {
+            val members = linkedSetOf<String>()
+            def.proxies.forEach { rawMember ->
+                val m = rawMember.trim()
+                when {
+                    m.isBlank() -> Unit
+                    m.equals("DIRECT", ignoreCase = true) -> members.add("direct")
+                    m.equals("REJECT", ignoreCase = true) ||
+                        m.equals("REJECT-DROP", ignoreCase = true) ||
+                        m.equals("PASS", ignoreCase = true) -> Unit
+                    m in groupNameToTag -> {
+                        val refTag = groupNameToTag.getValue(m)
+                        if (refTag != groupTag) members.add(refTag)
+                    }
+                    m in originalNameToTag -> members.add(originalNameToTag.getValue(m))
+                }
+            }
+
+            if (def.includeAll || (def.proxies.isEmpty() && def.filter.isNotBlank())) {
+                val includeRegex = def.filter.takeIf { it.isNotBlank() }?.let { compileFlexibleRegex(it) }
+                val excludeRegex = def.excludeFilter.takeIf { it.isNotBlank() }?.let { compileFlexibleRegex(it) }
+                proxyTags.forEach { pTag ->
+                    val matchedInclude = includeRegex?.containsMatchIn(pTag) ?: true
+                    val matchedExclude = excludeRegex?.containsMatchIn(pTag) ?: false
+                    if (matchedInclude && !matchedExclude) {
+                        members.add(pTag)
+                    }
+                }
+            }
+            resolvedMembers[groupTag] = members.toMutableList()
+        }
+
+        // 3. 检测并打破分组间的循环引用，避免 Sing-box 启动报 circular dependency
+        val groupTagSet = resolvedMembers.keys
+        val visiting = mutableSetOf<String>()
+        val visited = mutableSetOf<String>()
+        fun breakCycles(node: String) {
+            visiting.add(node)
+            val list = resolvedMembers[node] ?: return
+            val iter = list.iterator()
+            while (iter.hasNext()) {
+                val next = iter.next()
+                if (next in groupTagSet) {
+                    if (next in visiting) {
+                        iter.remove()
+                    } else if (next !in visited) {
+                        breakCycles(next)
+                    }
+                }
+            }
+            visiting.remove(node)
+            visited.add(node)
+        }
+        groupTagSet.toList().forEach { tag ->
+            if (tag !in visited) breakCycles(tag)
+        }
+
+        // 4. 迭代剪除空分组及对空分组的悬空引用，确保每个 Sing-box 策略组都合法非空
+        val activeTags = groupTagSet.toMutableSet()
+        var changed = true
+        while (changed) {
+            changed = false
+            val toDrop = activeTags.filter { tag ->
+                val list = resolvedMembers[tag].orEmpty()
+                list.none { it !in groupTagSet || it in activeTags }
+            }
+            if (toDrop.isNotEmpty()) {
+                activeTags.removeAll(toDrop.toSet())
+                changed = true
+            }
+        }
+
+        // 5. 生成 Sing-box selector / urltest JSON 对象
+        return groupDefs.mapNotNull { (groupTag, def) ->
+            if (groupTag !in activeTags) return@mapNotNull null
+            val validMembers = resolvedMembers[groupTag].orEmpty()
+                .filter { it !in groupTagSet || it in activeTags }
+                .distinct()
+            if (validMembers.isEmpty()) return@mapNotNull null
+
+            val outboundsArray = JSONArray().apply { validMembers.forEach { put(it) } }
+            val lowerType = def.type.lowercase()
+            if (lowerType == "url-test" || lowerType == "fallback" || lowerType == "load-balance") {
+                JSONObject().apply {
+                    put("type", "urltest")
+                    put("tag", groupTag)
+                    put("outbounds", outboundsArray)
+                    put("url", def.url.ifBlank { "https://www.gstatic.com/generate_204" })
+                    put("interval", "${def.intervalSec.coerceIn(60, 3600)}s")
+                    put("tolerance", def.tolerance.coerceIn(10, 500))
+                }
+            } else {
+                JSONObject().apply {
+                    put("type", "selector")
+                    put("tag", groupTag)
+                    put("outbounds", outboundsArray)
+                    put("default", validMembers.first())
+                }
+            }
+        }
+    }
+
+    private fun compileFlexibleRegex(pattern: String): Regex? {
+        return runCatching { Regex(pattern) }.getOrNull()
+            ?: runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+    }
+
+    private fun clashGroupDisplayType(rawType: String): String {
+        return when (rawType.trim().lowercase()) {
+            "url-test", "urltest" -> "URLTest"
+            "fallback" -> "Fallback"
+            "load-balance", "loadbalance" -> "LoadBalance"
+            else -> "Selector"
+        }
+    }
+
+    private fun resolvePreviewClashGroupMembers(
+        def: ClashProxyGroupDef,
+        allProxyNames: List<String>,
+        groupNames: Set<String>
+    ): List<String> {
+        val proxySet = allProxyNames.toSet()
+        val result = linkedSetOf<String>()
+        def.proxies.forEach { m ->
+            when {
+                m.equals("DIRECT", ignoreCase = true) -> result.add("direct")
+                m.equals("REJECT", ignoreCase = true) || m.equals("REJECT-DROP", ignoreCase = true) -> Unit
+                m in groupNames && m != def.name -> result.add(m)
+                m in proxySet -> result.add(m)
+            }
+        }
+        if (def.includeAll || (def.proxies.isEmpty() && def.filter.isNotBlank())) {
+            val inc = def.filter.takeIf { it.isNotBlank() }?.let { compileFlexibleRegex(it) }
+            val exc = def.excludeFilter.takeIf { it.isNotBlank() }?.let { compileFlexibleRegex(it) }
+            allProxyNames.forEach { name ->
+                if ((inc?.containsMatchIn(name) ?: true) && !(exc?.containsMatchIn(name) ?: false)) {
+                    result.add(name)
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    /**
+     * 解析 Clash YAML 中的 `proxy-groups:` 段，兼容块状多行列表与单行流式写法。
+     */
+    private fun extractClashProxyGroups(yaml: String): List<ClashProxyGroupDef> {
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        val sectionIdx = lines.indexOfFirst {
+            Regex("^\\s*proxy-groups\\s*:(?:\\s*#.*)?$", RegexOption.IGNORE_CASE).matches(it)
+        }
+        if (sectionIdx < 0) return emptyList()
+
+        val sectionIndent = lines[sectionIdx].indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+        val result = mutableListOf<ClashProxyGroupDef>()
+
+        var currentMap: MutableMap<String, Any>? = null
+        var currentProxies: MutableList<String>? = null
+        var inProxiesList = false
+        var itemIndent = -1
+        var proxiesKeyIndent = -1
+
+        fun flushGroup() {
+            val map = currentMap ?: return
+            val name = map.str("name")
+            if (name.isNotBlank()) {
+                val inlineList = (map["proxies"] as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                val finalProxies = (currentProxies ?: emptyList()) + (inlineList ?: emptyList())
+                result.add(
+                    ClashProxyGroupDef(
+                        name = name,
+                        type = map.str("type").ifBlank { "select" },
+                        proxies = finalProxies.distinct(),
+                        includeAll = map.boolVal("include-all", "include-all-proxies"),
+                        filter = map.str("filter"),
+                        excludeFilter = map.str("exclude-filter"),
+                        url = map.str("url"),
+                        intervalSec = map.intVal("interval", default = 300),
+                        tolerance = map.intVal("tolerance", default = 50)
+                    )
+                )
+            }
+            currentMap = null
+            currentProxies = null
+            inProxiesList = false
+            proxiesKeyIndent = -1
+        }
+
+        for (i in (sectionIdx + 1) until lines.size) {
+            val rawLine = lines[i]
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+
+            val indent = rawLine.indexOfFirst { !it.isWhitespace() }
+            if (indent <= sectionIndent && !trimmed.startsWith("-")) {
+                break
+            }
+
+            // 单行流式分组：- { name: ..., type: select, proxies: [...] }
+            if (trimmed.startsWith("-") && (itemIndent < 0 || indent <= itemIndent)) {
+                val flowCandidate = trimmed.removePrefix("-").trim()
+                if (flowCandidate.startsWith("{") && flowCandidate.endsWith("}")) {
+                    flushGroup()
+                    itemIndent = indent
+                    val parsed = parseYamlFlowObjectWithLists(flowCandidate)
+                    val name = parsed.str("name")
+                    if (name.isNotBlank()) {
+                        val list = (parsed["proxies"] as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } } ?: emptyList()
+                        result.add(
+                            ClashProxyGroupDef(
+                                name = name,
+                                type = parsed.str("type").ifBlank { "select" },
+                                proxies = list.distinct(),
+                                includeAll = parsed.boolVal("include-all", "include-all-proxies"),
+                                filter = parsed.str("filter"),
+                                excludeFilter = parsed.str("exclude-filter"),
+                                url = parsed.str("url"),
+                                intervalSec = parsed.intVal("interval", default = 300),
+                                tolerance = parsed.intVal("tolerance", default = 50)
+                            )
+                        )
+                    }
+                    continue
+                }
+            }
+
+            // 处于当前分组的 proxies: 子列表中：- 节点名
+            if (inProxiesList && trimmed.startsWith("-") && indent >= proxiesKeyIndent && (itemIndent < 0 || indent > itemIndent)) {
+                val member = unquoteYaml(trimmed.removePrefix("-").trim())
+                if (member.isNotBlank()) {
+                    currentProxies?.add(member)
+                }
+                continue
+            }
+
+            // 新分组起始：- name: xxx
+            if (trimmed.startsWith("- ")) {
+                if (itemIndent < 0 || indent <= itemIndent) {
+                    flushGroup()
+                    itemIndent = indent
+                    currentMap = mutableMapOf()
+                    currentProxies = mutableListOf()
+                    val firstPair = trimmed.removePrefix("- ").trim()
+                    parseKeyValueLine(firstPair)?.let { (k, v) ->
+                        if (k == "proxies" && v is String && v.startsWith("[") && v.endsWith("]")) {
+                            currentProxies?.addAll(parseYamlInlineList(v))
+                        } else if (k == "proxies" && v is String && v.isEmpty()) {
+                            inProxiesList = true
+                            proxiesKeyIndent = indent + 2
+                        } else {
+                            currentMap?.put(k, v)
+                        }
+                    }
+                    continue
+                }
+            }
+
+            val map = currentMap ?: continue
+            val kv = parseKeyValueLine(trimmed) ?: continue
+            val (key, value) = kv
+
+            if (key == "proxies") {
+                if (value is String && value.startsWith("[") && value.endsWith("]")) {
+                    currentProxies?.addAll(parseYamlInlineList(value))
+                    inProxiesList = false
+                } else if (value is String && value.isEmpty()) {
+                    inProxiesList = true
+                    proxiesKeyIndent = indent
+                } else {
+                    inProxiesList = false
+                }
+            } else {
+                inProxiesList = false
+                map[key] = value
+            }
+        }
+        flushGroup()
+        return result
+    }
+
+    private fun parseYamlFlowObjectWithLists(text: String): Map<String, Any> {
+        val inner = text.trim().removePrefix("{").removeSuffix("}").trim()
+        if (inner.isEmpty()) return emptyMap()
+        val result = mutableMapOf<String, Any>()
+        for (token in splitTopLevel(inner, ',')) {
+            val pair = parseKeyValueLine(token.trim()) ?: continue
+            val (k, v) = pair
+            if (v is String && v.startsWith("[") && v.endsWith("]")) {
+                result[k] = parseYamlInlineList(v)
+            } else if (v is String && v.startsWith("{") && v.endsWith("}")) {
+                result[k] = parseYamlFlowObject(v)
+            } else {
+                result[k] = v
+            }
+        }
+        return result
+    }
+
+    private fun parseYamlInlineList(text: String): List<String> {
+        val inner = text.trim().removePrefix("[").removeSuffix("]").trim()
+        if (inner.isEmpty()) return emptyList()
+        return splitTopLevel(inner, ',')
+            .map { unquoteYaml(it.trim()) }
+            .filter { it.isNotBlank() }
     }
 
     /**
@@ -866,7 +1328,15 @@ object SubscriptionConverter {
         if (colonIdx <= 0) return null
         val key = unquoteYaml(line.substring(0, colonIdx).trim()).lowercase()
         val rawValue = line.substring(colonIdx + 1).trim()
-        val value = unquoteYaml(rawValue)
+        val isQuoted = rawValue.length >= 2 &&
+            ((rawValue.startsWith("\"") && rawValue.endsWith("\"")) ||
+                (rawValue.startsWith("'") && rawValue.endsWith("'")))
+        // YAML 中未加引号的 null / ~ 表示空值，避免被当成字面量字符串 "null" 写入 Sing-box 配置
+        val value = if (!isQuoted && (rawValue.equals("null", ignoreCase = true) || rawValue == "~")) {
+            ""
+        } else {
+            unquoteYaml(rawValue)
+        }
         return key to value
     }
 
@@ -936,6 +1406,35 @@ object SubscriptionConverter {
         "auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"
     )
 
+    private val VALID_UTLS_FINGERPRINTS = setOf(
+        "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
+    )
+
+    private val HEX_SHORT_ID_REGEX = Regex("^[0-9a-fA-F]{1,16}$")
+
+    internal fun sanitizeVlessFlow(rawFlow: String, hasTls: Boolean, hasTransport: Boolean): String? {
+        if (!hasTls || hasTransport) return null
+        val normalized = rawFlow.trim().lowercase()
+        return when (normalized) {
+            "xtls-rprx-vision", "xtls-rprx-vision-udp443" -> "xtls-rprx-vision"
+            else -> null
+        }
+    }
+
+    internal fun sanitizeUtlsFingerprint(rawFp: String, requireForReality: Boolean): String? {
+        val normalized = rawFp.trim().lowercase()
+        return when {
+            normalized in VALID_UTLS_FINGERPRINTS -> normalized
+            requireForReality -> "chrome"
+            else -> null
+        }
+    }
+
+    internal fun sanitizeRealityShortId(rawSid: String): String? {
+        val trimmed = rawSid.trim()
+        return trimmed.takeIf { HEX_SHORT_ID_REGEX.matches(it) }
+    }
+
     private fun convertClashProxyMapToSingBox(map: Map<String, Any>): JSONObject? {
         val type = map.str("type").lowercase()
         val tag = map.str("name").ifBlank { return null }
@@ -983,9 +1482,13 @@ object SubscriptionConverter {
                     put("server", server)
                     put("server_port", port)
                     put("uuid", uuid)
-                    val flow = map.str("flow")
-                    if (flow.isNotBlank()) put("flow", flow)
                     attachClashTlsAndTransport(this, map, defaultTls = false)
+                    val flow = sanitizeVlessFlow(
+                        rawFlow = map.str("flow"),
+                        hasTls = optJSONObject("tls")?.optBoolean("enabled", false) == true,
+                        hasTransport = has("transport")
+                    )
+                    if (flow != null) put("flow", flow)
                 }
             }
 
@@ -1092,10 +1595,11 @@ object SubscriptionConverter {
                 if (map.boolVal("skip-cert-verify")) put("insecure", true)
                 val realityPubKey = realityOpts.str("public-key")
                 val hasValidReality = realityPubKey.isNotBlank()
-                val fp = map.str("client-fingerprint").ifBlank {
-                    if (hasValidReality) "chrome" else ""
-                }
-                if (fp.isNotBlank()) {
+                val fp = sanitizeUtlsFingerprint(
+                    rawFp = map.str("client-fingerprint"),
+                    requireForReality = hasValidReality
+                )
+                if (fp != null) {
                     put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
                 }
                 if (hasValidReality) {
@@ -1104,8 +1608,8 @@ object SubscriptionConverter {
                         JSONObject().apply {
                             put("enabled", true)
                             put("public_key", realityPubKey)
-                            val sid = realityOpts.str("short-id")
-                            if (sid.isNotBlank()) put("short_id", sid)
+                            val sid = sanitizeRealityShortId(realityOpts.str("short-id"))
+                            if (sid != null) put("short_id", sid)
                         }
                     )
                 }
@@ -1277,31 +1781,34 @@ object SubscriptionConverter {
             put("server", host)
             put("server_port", port)
             put("uuid", uuid)
-            params["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
-
             val security = params["security"].orEmpty().lowercase()
-            if (security == "tls" || security == "reality") {
+            val realityPubKey = params["pbk"].orEmpty().trim()
+            val hasValidReality = security == "reality" && realityPubKey.isNotBlank()
+            if (security == "tls" || hasValidReality) {
                 put(
                     "tls",
                     JSONObject().apply {
                         put("enabled", true)
-                        params["sni"]?.takeIf { it.isNotBlank() }?.let { put("server_name", it) }
+                        params["sni"]?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                            ?.let { put("server_name", it) }
                         if (params["allowinsecure"] == "1" || params["insecure"] == "1") {
                             put("insecure", true)
                         }
-                        val fp = params["fp"].orEmpty().ifBlank {
-                            if (security == "reality") "chrome" else ""
-                        }
-                        if (fp.isNotBlank()) {
+                        val fp = sanitizeUtlsFingerprint(
+                            rawFp = params["fp"].orEmpty(),
+                            requireForReality = hasValidReality
+                        )
+                        if (fp != null) {
                             put("utls", JSONObject().put("enabled", true).put("fingerprint", fp))
                         }
-                        if (security == "reality") {
+                        if (hasValidReality) {
                             put(
                                 "reality",
                                 JSONObject().apply {
                                     put("enabled", true)
-                                    put("public_key", params["pbk"].orEmpty())
-                                    params["sid"]?.takeIf { it.isNotBlank() }?.let { put("short_id", it) }
+                                    put("public_key", realityPubKey)
+                                    sanitizeRealityShortId(params["sid"].orEmpty())
+                                        ?.let { put("short_id", it) }
                                 }
                             )
                         }
@@ -1320,14 +1827,26 @@ object SubscriptionConverter {
                         }
                     }
                 )
-                "grpc" -> put(
-                    "transport",
-                    JSONObject().apply {
-                        put("type", "grpc")
-                        put("service_name", params["servicename"].orEmpty())
+                "grpc" -> {
+                    val serviceName = params["servicename"].orEmpty().trim()
+                    if (serviceName.isNotBlank()) {
+                        put(
+                            "transport",
+                            JSONObject().apply {
+                                put("type", "grpc")
+                                put("service_name", serviceName)
+                            }
+                        )
                     }
-                )
+                }
             }
+
+            val flow = sanitizeVlessFlow(
+                rawFlow = params["flow"].orEmpty(),
+                hasTls = optJSONObject("tls")?.optBoolean("enabled", false) == true,
+                hasTransport = has("transport")
+            )
+            if (flow != null) put("flow", flow)
         }
     }
 
@@ -1421,8 +1940,10 @@ object SubscriptionConverter {
             put("server_port", port)
             // URI.userInfo 已完成百分号解码，避免二次解码破坏含 '+' 的密码
             put("password", password)
-            params["obfs"]?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { obfs ->
-                put("obfs", JSONObject().put("type", obfs).put("password", params["obfs-password"].orEmpty()))
+            val obfs = params["obfs"]?.trim()?.lowercase().orEmpty()
+            val obfsPwd = params["obfs-password"].orEmpty().trim()
+            if (obfs == "salamander" && obfsPwd.isNotBlank()) {
+                put("obfs", JSONObject().put("type", "salamander").put("password", obfsPwd))
             }
             put(
                 "tls",

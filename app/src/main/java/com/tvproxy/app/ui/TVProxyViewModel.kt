@@ -11,6 +11,7 @@ import com.tvproxy.app.core.CoreKernelProvider
 import com.tvproxy.app.core.KernelApiClient
 import com.tvproxy.app.model.ConnectionSummary
 import com.tvproxy.app.model.OutboundMode
+import com.tvproxy.app.model.ProxyGroup
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.ServiceCheckStatus
 import com.tvproxy.app.model.SplitTunnelConfig
@@ -109,6 +110,10 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     },
                     uiStateProvider = { _uiState.value },
                     onConfigUpdated = {
+                        // 手机端导入或更新配置成功后自动收起电视端扫码弹窗，焦点自动回到主控开关
+                        _uiState.update { state ->
+                            if (state.isQrDialogVisible) state.copy(isQrDialogVisible = false) else state
+                        }
                         TVProxyVpnService.reloadIfRunning(app)
                     },
                     onSplitTunnelUpdated = {
@@ -117,8 +122,8 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     onOutboundModeUpdated = { mode ->
                         applyOutboundModeToKernel(mode)
                     },
-                    onSelectNode = { nodeName ->
-                        selectNodeByName(nodeName)
+                    onSelectNode = { groupName, nodeName ->
+                        selectNodeByName(nodeName, groupName)
                     },
                     onTestAllDelays = {
                         testAllNodesDelay()
@@ -183,17 +188,34 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     configRepository.getLocalNodesPreview()
                 }
                 _uiState.update { current ->
-                    val delayMap = current.nodes.associateBy({ it.name }, { it.delayMs })
-                    val mergedNodes = preview.nodes.map { node ->
-                        node.copy(delayMs = delayMap[node.name])
+                    val delayMap = collectDelayMap(current)
+                    val incomingGroups = preview.groups.ifEmpty {
+                        if (preview.nodes.isNotEmpty()) {
+                            listOf(
+                                ProxyGroup(
+                                    name = preview.groupName,
+                                    type = "Selector",
+                                    selectedNode = preview.selectedNode,
+                                    nodes = preview.nodes
+                                )
+                            )
+                        } else {
+                            emptyList()
+                        }
                     }
+                    val mergedGroups = applyDelayMapToGroups(incomingGroups, delayMap)
+                    val activeGroup = mergedGroups.firstOrNull { it.name == current.activeGroupName }
+                        ?: mergedGroups.firstOrNull { it.name == preview.groupName }
+                        ?: mergedGroups.firstOrNull()
+
                     current.copy(
                         profiles = profiles,
                         activeProfileId = activeId,
                         activeProfileName = activeName,
-                        activeGroupName = preview.groupName,
-                        selectedNodeName = preview.selectedNode,
-                        nodes = mergedNodes
+                        proxyGroups = mergedGroups,
+                        activeGroupName = activeGroup?.name ?: preview.groupName,
+                        selectedNodeName = activeGroup?.selectedNode ?: preview.selectedNode,
+                        nodes = activeGroup?.nodes ?: emptyList()
                     )
                 }
             }
@@ -216,16 +238,43 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                 apiClient.pollProxySnapshot(intervalMs = 5_000L).collect { result ->
                     result.onSuccess { snapshot ->
                         _uiState.update { current ->
-                            // 保留正在测速状态和刚测出的延迟
-                            val delayMap = current.nodes.associateBy({ it.name }, { it.delayMs })
-                            val mergedNodes = snapshot.nodes.map { node ->
-                                node.copy(delayMs = node.delayMs ?: delayMap[node.name])
+                            // 保留正在测速状态和刚测出的延迟，同时保持用户当前正在浏览的机场分类标签
+                            val delayMap = collectDelayMap(current)
+                            val testingSet = collectTestingSet(current)
+                            val incomingGroups = snapshot.groups.ifEmpty {
+                                if (snapshot.nodes.isNotEmpty()) {
+                                    listOf(
+                                        ProxyGroup(
+                                            name = snapshot.groupName,
+                                            type = "Selector",
+                                            selectedNode = snapshot.selectedNode,
+                                            nodes = snapshot.nodes
+                                        )
+                                    )
+                                } else {
+                                    emptyList()
+                                }
                             }
+                            val mergedGroups = incomingGroups.map { group ->
+                                group.copy(
+                                    nodes = group.nodes.map { node ->
+                                        node.copy(
+                                            delayMs = node.delayMs ?: delayMap[node.name],
+                                            isTesting = node.name in testingSet
+                                        )
+                                    }
+                                )
+                            }
+                            val activeGroup = mergedGroups.firstOrNull { it.name == current.activeGroupName }
+                                ?: mergedGroups.firstOrNull { it.name == snapshot.groupName }
+                                ?: mergedGroups.firstOrNull()
+
                             current.copy(
                                 isApiReachable = true,
-                                activeGroupName = snapshot.groupName,
-                                selectedNodeName = snapshot.selectedNode,
-                                nodes = mergedNodes
+                                proxyGroups = mergedGroups,
+                                activeGroupName = activeGroup?.name ?: snapshot.groupName,
+                                selectedNodeName = activeGroup?.selectedNode ?: snapshot.selectedNode,
+                                nodes = activeGroup?.nodes ?: emptyList()
                             )
                         }
                     }.onFailure {
@@ -260,27 +309,100 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun selectNode(node: ProxyNode) {
-        val group = _uiState.value.activeGroupName
+    private fun collectDelayMap(state: TVProxyUiState): Map<String, Int?> {
+        val map = mutableMapOf<String, Int?>()
+        state.proxyGroups.forEach { g ->
+            g.nodes.forEach { n -> if (n.delayMs != null) map[n.name] = n.delayMs }
+        }
+        state.nodes.forEach { n -> if (n.delayMs != null) map[n.name] = n.delayMs }
+        return map
+    }
+
+    private fun collectTestingSet(state: TVProxyUiState): Set<String> {
+        val set = mutableSetOf<String>()
+        state.proxyGroups.forEach { g ->
+            g.nodes.forEach { n -> if (n.isTesting) set.add(n.name) }
+        }
+        state.nodes.forEach { n -> if (n.isTesting) set.add(n.name) }
+        return set
+    }
+
+    private fun applyDelayMapToGroups(
+        groups: List<ProxyGroup>,
+        delayMap: Map<String, Int?>
+    ): List<ProxyGroup> {
+        return groups.map { g ->
+            g.copy(nodes = g.nodes.map { n -> n.copy(delayMs = n.delayMs ?: delayMap[n.name]) })
+        }
+    }
+
+    fun selectGroup(groupName: String) {
+        _uiState.update { state ->
+            val target = state.proxyGroups.firstOrNull { it.name == groupName } ?: return@update state
+            state.copy(
+                activeGroupName = target.name,
+                selectedNodeName = target.selectedNode,
+                nodes = target.nodes
+            )
+        }
+    }
+
+    fun selectNode(node: ProxyNode, groupName: String? = null) {
+        val targetGroupName = groupName?.takeIf { it.isNotBlank() } ?: _uiState.value.activeGroupName
+        val targetGroup = _uiState.value.proxyGroups.firstOrNull { it.name == targetGroupName }
+        // URLTest / Fallback 等自动选优组由内核自动选择，忽略手动覆盖
+        if (targetGroup != null && !targetGroup.type.equals("Selector", ignoreCase = true)) {
+            return
+        }
+
         // 立即更新 TV 界面选中态并持久化默认节点（未开启代理时也可提前选节点）
         _uiState.update { state ->
+            val updatedGroups = state.proxyGroups.map { g ->
+                if (g.name == targetGroupName) {
+                    g.copy(
+                        selectedNode = node.name,
+                        nodes = g.nodes.map { it.copy(isSelected = it.name == node.name) }
+                    )
+                } else {
+                    g
+                }
+            }
+            val isCurrentGroup = state.activeGroupName == targetGroupName
             state.copy(
-                selectedNodeName = node.name,
-                nodes = state.nodes.map { it.copy(isSelected = it.name == node.name) }
+                proxyGroups = updatedGroups,
+                selectedNodeName = if (isCurrentGroup) node.name else state.selectedNodeName,
+                nodes = if (isCurrentGroup) {
+                    state.nodes.map { it.copy(isSelected = it.name == node.name) }
+                } else {
+                    state.nodes
+                }
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            configRepository.updatePreferredNode(group, node.name)
+            configRepository.updatePreferredNode(targetGroupName, node.name)
             if (_uiState.value.vpnState == VpnState.RUNNING) {
-                apiClient.selectProxyNode(group, node.name)
+                apiClient.selectProxyNode(targetGroupName, node.name)
             }
         }
     }
 
-    fun selectNodeByName(nodeName: String): Boolean {
-        val target = _uiState.value.nodes.firstOrNull { it.name == nodeName } ?: return false
-        selectNode(target)
-        return true
+    fun selectNodeByName(nodeName: String, groupName: String? = null): Pair<Boolean, String> {
+        val state = _uiState.value
+        val targetGroupName = groupName?.takeIf { it.isNotBlank() } ?: state.activeGroupName
+        val targetGroup = state.proxyGroups.firstOrNull { it.name == targetGroupName }
+        if (targetGroup != null) {
+            if (!targetGroup.type.equals("Selector", ignoreCase = true)) {
+                return false to "「$targetGroupName」为自动选优组，由内核自动选择最快节点"
+            }
+            val targetNode = targetGroup.nodes.firstOrNull { it.name == nodeName }
+                ?: return false to "未在「$targetGroupName」中找到节点「$nodeName」"
+            selectNode(targetNode, targetGroupName)
+            return true to "已切换「$targetGroupName」至「$nodeName」"
+        }
+        val fallbackNode = state.nodes.firstOrNull { it.name == nodeName }
+            ?: return false to "未找到节点「$nodeName」"
+        selectNode(fallbackNode, targetGroupName)
+        return true to "已切换至节点「$nodeName」"
     }
 
     fun selectProfile(profileId: String) {
@@ -332,34 +454,64 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun testAllNodesDelay() {
-        val currentNodes = _uiState.value.nodes
-        if (currentNodes.isEmpty() || _uiState.value.isTestingAllDelays) return
-        if (_uiState.value.vpnState != VpnState.RUNNING) return
+        val stateSnapshot = _uiState.value
+        if (stateSnapshot.isTestingAllDelays || stateSnapshot.vpnState != VpnState.RUNNING) return
+
+        val nonTestableTypes = setOf("selector", "urltest", "fallback", "loadbalance", "direct", "block")
+        val groupNames = stateSnapshot.proxyGroups.map { it.name }.toSet()
+        // 优先测当前分类下的真实节点；若当前主分类仅引用子分组，则测全部分组中的所有真实节点
+        val currentRealNodes = stateSnapshot.nodes.filter {
+            it.type.lowercase() !in nonTestableTypes && it.name !in groupNames && !it.name.equals("direct", ignoreCase = true)
+        }
+        val targetNames = (if (currentRealNodes.isNotEmpty()) {
+            currentRealNodes.map { it.name }
+        } else {
+            stateSnapshot.proxyGroups.flatMap { it.nodes }
+                .filter { it.type.lowercase() !in nonTestableTypes && it.name !in groupNames && !it.name.equals("direct", ignoreCase = true) }
+                .map { it.name }
+        }).distinct()
+
+        if (targetNames.isEmpty()) return
+        val targetSet = targetNames.toSet()
 
         viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
                     isTestingAllDelays = true,
-                    nodes = state.nodes.map { it.copy(isTesting = true) }
+                    proxyGroups = state.proxyGroups.map { g ->
+                        g.copy(nodes = g.nodes.map { n -> if (n.name in targetSet) n.copy(isTesting = true) else n })
+                    },
+                    nodes = state.nodes.map { n -> if (n.name in targetSet) n.copy(isTesting = true) else n }
                 )
             }
 
-            // 限制 8 并发防止低功耗电视路由器打满，每测完一个节点即刻回写 UI（实时渐进反馈）
+            // 限制 8 并发防止低功耗电视路由器打满，每测完一个节点即刻回写全部相关分组的 UI（实时渐进反馈）
             val semaphore = Semaphore(8)
             coroutineScope {
-                currentNodes.map { node ->
+                targetNames.map { nodeName ->
                     async(Dispatchers.IO) {
                         val measured = semaphore.withPermit {
                             apiClient.testProxyDelay(
-                                nodeName = node.name,
+                                nodeName = nodeName,
                                 timeoutMs = 3500
                             )
                         }
                         val finalDelay = measured ?: -1
                         _uiState.update { state ->
                             state.copy(
+                                proxyGroups = state.proxyGroups.map { g ->
+                                    g.copy(
+                                        nodes = g.nodes.map { item ->
+                                            if (item.name == nodeName) {
+                                                item.copy(delayMs = finalDelay, isTesting = false)
+                                            } else {
+                                                item
+                                            }
+                                        }
+                                    )
+                                },
                                 nodes = state.nodes.map { item ->
-                                    if (item.name == node.name) {
+                                    if (item.name == nodeName) {
                                         item.copy(delayMs = finalDelay, isTesting = false)
                                     } else {
                                         item
@@ -374,6 +526,9 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { state ->
                 state.copy(
                     isTestingAllDelays = false,
+                    proxyGroups = state.proxyGroups.map { g ->
+                        g.copy(nodes = g.nodes.map { it.copy(isTesting = false) })
+                    },
                     nodes = state.nodes.map { it.copy(isTesting = false) }
                 )
             }

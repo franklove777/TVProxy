@@ -3,6 +3,7 @@ package com.tvproxy.app.core
 import android.util.Log
 import com.tvproxy.app.data.ConfigRepository
 import com.tvproxy.app.model.ConnectionSummary
+import com.tvproxy.app.model.ProxyGroup
 import com.tvproxy.app.model.ProxyNode
 import com.tvproxy.app.model.TrafficStats
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +29,8 @@ import kotlin.coroutines.coroutineContext
 data class ProxyGroupSnapshot(
     val groupName: String,
     val selectedNode: String,
-    val nodes: List<ProxyNode>
+    val nodes: List<ProxyNode>,
+    val groups: List<ProxyGroup> = emptyList()
 )
 
 /**
@@ -116,42 +118,22 @@ open class ClashApiClient(
                 val root = JSONObject(body)
                 val proxiesObj = root.optJSONObject("proxies") ?: JSONObject()
 
-                val selectorEntry = findPrimarySelectorGroup(proxiesObj)
-                if (selectorEntry == null) {
+                val allGroups = extractAllProxyGroups(proxiesObj)
+                if (allGroups.isEmpty()) {
                     return@runCatching ProxyGroupSnapshot(
                         groupName = "PROXY",
                         selectedNode = "direct",
-                        nodes = emptyList()
+                        nodes = emptyList(),
+                        groups = emptyList()
                     )
                 }
 
-                val (groupName, groupJson) = selectorEntry
-                val currentNow = groupJson.optString("now", "")
-                val allArray = groupJson.optJSONArray("all")
-                val nodes = mutableListOf<ProxyNode>()
-
-                if (allArray != null) {
-                    for (i in 0 until allArray.length()) {
-                        val nodeName = allArray.optString(i)
-                        if (nodeName.isBlank()) continue
-                        val detail = proxiesObj.optJSONObject(nodeName)
-                        val type = detail?.optString("type").orEmpty().ifBlank { "Proxy" }
-                        val lastDelay = extractLatestDelay(detail)
-                        nodes.add(
-                            ProxyNode(
-                                name = nodeName,
-                                type = type,
-                                delayMs = lastDelay,
-                                isSelected = nodeName == currentNow
-                            )
-                        )
-                    }
-                }
-
+                val primaryGroup = findPrimaryGroup(allGroups)
                 ProxyGroupSnapshot(
-                    groupName = groupName,
-                    selectedNode = currentNow.ifBlank { nodes.firstOrNull()?.name ?: "未选择" },
-                    nodes = nodes
+                    groupName = primaryGroup.name,
+                    selectedNode = primaryGroup.selectedNode,
+                    nodes = primaryGroup.nodes,
+                    groups = allGroups
                 )
             }
         }
@@ -311,6 +293,80 @@ open class ClashApiClient(
         awaitClose {
             ws.close(1000, "Client unsubscribed")
         }
+    }
+
+    private fun extractAllProxyGroups(proxiesObj: JSONObject): List<ProxyGroup> {
+        val groupTypes = setOf("selector", "urltest", "fallback", "loadbalance")
+        val rawGroups = linkedMapOf<String, JSONObject>()
+
+        val keys = proxiesObj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val obj = proxiesObj.optJSONObject(key) ?: continue
+            val type = obj.optString("type").lowercase()
+            if (type in groupTypes && obj.optJSONArray("all") != null) {
+                rawGroups[key] = obj
+            }
+        }
+        if (rawGroups.isEmpty()) return emptyList()
+
+        // 优先遵循 GLOBAL.all 中的配置声明顺序，避免 JSONObject 无序导致机场分类顺序混乱
+        val orderedNames = mutableListOf<String>()
+        val globalAll = proxiesObj.optJSONObject("GLOBAL")?.optJSONArray("all")
+        if (globalAll != null) {
+            for (i in 0 until globalAll.length()) {
+                val name = globalAll.optString(i)
+                if (name in rawGroups && name != "GLOBAL" && name !in orderedNames) {
+                    orderedNames.add(name)
+                }
+            }
+        }
+        rawGroups.keys.forEach { name ->
+            if (name != "GLOBAL" && name !in orderedNames) {
+                orderedNames.add(name)
+            }
+        }
+        // 仅当不存在其他策略组时才展示 GLOBAL
+        if (orderedNames.isEmpty() && "GLOBAL" in rawGroups) {
+            orderedNames.add("GLOBAL")
+        }
+
+        return orderedNames.mapNotNull { groupName ->
+            val groupJson = rawGroups[groupName] ?: return@mapNotNull null
+            val groupType = groupJson.optString("type").ifBlank { "Selector" }
+            val currentNow = groupJson.optString("now", "")
+            val allArray = groupJson.optJSONArray("all") ?: return@mapNotNull null
+            val nodes = mutableListOf<ProxyNode>()
+            for (i in 0 until allArray.length()) {
+                val nodeName = allArray.optString(i)
+                if (nodeName.isBlank()) continue
+                val detail = proxiesObj.optJSONObject(nodeName)
+                val type = detail?.optString("type").orEmpty().ifBlank { "Proxy" }
+                val lastDelay = extractLatestDelay(detail)
+                nodes.add(
+                    ProxyNode(
+                        name = nodeName,
+                        type = type,
+                        delayMs = lastDelay,
+                        isSelected = nodeName == currentNow
+                    )
+                )
+            }
+            if (nodes.isEmpty()) return@mapNotNull null
+            ProxyGroup(
+                name = groupName,
+                type = groupType,
+                selectedNode = currentNow.ifBlank { nodes.first().name },
+                nodes = nodes
+            )
+        }
+    }
+
+    private fun findPrimaryGroup(groups: List<ProxyGroup>): ProxyGroup {
+        for (preferred in preferredSelectorNames) {
+            groups.firstOrNull { it.name.equals(preferred, ignoreCase = true) }?.let { return it }
+        }
+        return groups.firstOrNull { it.type.equals("selector", ignoreCase = true) } ?: groups.first()
     }
 
     protected open fun findPrimarySelectorGroup(proxiesObj: JSONObject): Pair<String, JSONObject>? {
