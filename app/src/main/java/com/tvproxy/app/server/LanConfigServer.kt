@@ -38,6 +38,7 @@ class LanConfigServer(
     private val onTestAllDelays: () -> Unit = {},
     private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
     private val onCheckServices: () -> Unit = {},
+    private val crashLogProvider: () -> String = { "" },
     cacheDir: File? = null
 ) : NanoHTTPD("0.0.0.0", port) {
 
@@ -93,6 +94,11 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/vpn/toggle" -> handleToggleVpn()
                 method == Method.GET && uri == "/api/services" -> handleGetServices()
                 method == Method.POST && uri == "/api/services/check" -> handleCheckServices()
+                method == Method.GET && uri == "/api/crash" -> newFixedLengthResponse(
+                    Response.Status.OK,
+                    "text/plain; charset=utf-8",
+                    crashLogProvider().ifBlank { "No crash recorded." }
+                )
                 else -> jsonResponse(
                     Response.Status.NOT_FOUND,
                     JSONObject().put("error", "Not Found: $uri")
@@ -545,8 +551,8 @@ class LanConfigServer(
 
     private fun handleSelectNode(session: IHTTPSession): Response {
         val obj = JSONObject(readRequestBody(session))
-        val name = obj.optString("name").trim()
-        val group = obj.optString("group").trim().ifBlank { null }
+        val name = obj.optString("name")
+        val group = obj.optString("group").takeIf { it.isNotBlank() }
         if (name.isBlank()) {
             return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("ok", false).put("error", "缺少节点名称"))
         }
@@ -632,6 +638,16 @@ class LanConfigServer(
     }
 
     private fun readRequestBody(session: IHTTPSession): String {
+        // NanoHTTPD 2.3.1 在 Content-Type 未显式声明 charset 时默认按 US-ASCII 解码 postData，
+        // 会把中文和 Emoji 节点名破坏成乱码导致「未找到节点」；在 parseBody 前强制补全 UTF-8。
+        runCatching {
+            val headers = session.headers
+            val rawCt = headers["content-type"].orEmpty()
+            if (!rawCt.contains("charset=", ignoreCase = true)) {
+                val baseCt = rawCt.ifBlank { "application/json" }
+                headers["content-type"] = "$baseCt; charset=utf-8"
+            }
+        }
         val files = HashMap<String, String>()
         session.parseBody(files)
         return files["postData"].orEmpty()
@@ -653,7 +669,9 @@ class LanConfigServer(
             .replace("__CORE_NAME__", configRepository.coreName)
             .replace("__CONFIG_FORMAT__", configRepository.configFormat)
             .replace("__CONFIG_FORMAT_UPPER__", configRepository.configFormat.uppercase())
-        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html).apply {
+            addHeader("Cache-Control", "no-store, no-cache, must-revalidate")
+        }
     }
 
     companion object {
@@ -1626,7 +1644,7 @@ class LanConfigServer(
                           const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
                           const res = await fetchWithTimeout('/api/qr/decode', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: { 'Content-Type': 'application/json; charset=utf-8' },
                             body: JSON.stringify({ imageBase64: dataUrl })
                           }, 5000);
                           const data = await res.json();
@@ -1836,7 +1854,7 @@ class LanConfigServer(
                   if (!node) return;
                   const res = await fetchWithTimeout('/api/nodes/select', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json; charset=utf-8' },
                     body: JSON.stringify({ group: activePhoneGroupName, name: node.name })
                   }, 15000);
                   const data = await res.json();
@@ -1925,7 +1943,7 @@ class LanConfigServer(
                   renderOutboundMode(mode);
                   const res = await fetch('/api/outbound-mode', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json; charset=utf-8' },
                     body: JSON.stringify({ mode })
                   });
                   const data = await res.json();
@@ -1999,7 +2017,7 @@ class LanConfigServer(
                     btn.textContent = '正在同步至 TV...';
                     const res = await fetchWithTimeout('/api/profiles/import-content', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ content, name: name || '手机中转订阅' })
                     }, 20000);
                     const data = await res.json();
@@ -2040,7 +2058,7 @@ class LanConfigServer(
                   let timedOut = false;
                   const fetchOpts = {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json; charset=utf-8' },
                     body: JSON.stringify({ url, name })
                   };
                   if (typeof AbortController !== 'undefined') {
@@ -2113,7 +2131,7 @@ class LanConfigServer(
                       const dataUrl = await compressImageToDataUrl(file, 1200);
                       const res = await fetchWithTimeout('/api/qr/decode', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json; charset=utf-8' },
                         body: JSON.stringify({ imageBase64: dataUrl })
                       }, 20000);
                       const data = await res.json();
@@ -2170,7 +2188,7 @@ class LanConfigServer(
                     const name = file.name.replace(/\.(json|yaml|yml|txt)$/i, '');
                     const res = await fetchWithTimeout('/api/profiles/import-content', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ content: text, name })
                     }, 25000);
                     const data = await res.json();
@@ -2189,7 +2207,7 @@ class LanConfigServer(
                   try {
                     const res = await fetchWithTimeout('/api/profiles/select', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ id })
                     }, 15000);
                     const data = await res.json();
@@ -2205,7 +2223,7 @@ class LanConfigServer(
                   try {
                     const res = await fetchWithTimeout('/api/profiles/refresh', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ id })
                     }, 25000);
                     const data = await res.json();
@@ -2221,7 +2239,7 @@ class LanConfigServer(
                   try {
                     const res = await fetchWithTimeout('/api/profiles/refresh', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ all: true })
                     }, 45000);
                     const data = await res.json();
@@ -2238,7 +2256,7 @@ class LanConfigServer(
                   try {
                     const res = await fetchWithTimeout('/api/profiles/delete', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ id })
                     }, 15000);
                     const data = await res.json();
@@ -2255,7 +2273,7 @@ class LanConfigServer(
                   try {
                     const res = await fetchWithTimeout('/api/config', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
                       body: JSON.stringify({ config: raw })
                     }, 20000);
                     const data = await res.json();
@@ -2312,7 +2330,7 @@ class LanConfigServer(
                 async function saveSplitTunnel() {
                   const res = await fetch('/api/split-tunnel', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json; charset=utf-8' },
                     body: JSON.stringify({ mode: currentMode, packages: Array.from(selectedPkgs) })
                   });
                   const data = await res.json();

@@ -134,6 +134,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     onCheckServices = {
                         checkAllServices()
                     },
+                    crashLogProvider = { app.readLastCrashLog() },
                     cacheDir = app.cacheDir
                 )
                 server.start(30_000, false)
@@ -388,21 +389,25 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectNodeByName(nodeName: String, groupName: String? = null): Pair<Boolean, String> {
         val state = _uiState.value
+        val trimmedNode = nodeName.trim()
         val targetGroupName = groupName?.takeIf { it.isNotBlank() } ?: state.activeGroupName
         val targetGroup = state.proxyGroups.firstOrNull { it.name == targetGroupName }
+            ?: state.proxyGroups.firstOrNull { it.name.trim() == targetGroupName.trim() }
         if (targetGroup != null) {
             if (!targetGroup.type.equals("Selector", ignoreCase = true)) {
-                return false to "「$targetGroupName」为自动选优组，由内核自动选择最快节点"
+                return false to "「${targetGroup.name}」为自动选优组，由内核自动选择最快节点"
             }
             val targetNode = targetGroup.nodes.firstOrNull { it.name == nodeName }
-                ?: return false to "未在「$targetGroupName」中找到节点「$nodeName」"
-            selectNode(targetNode, targetGroupName)
-            return true to "已切换「$targetGroupName」至「$nodeName」"
+                ?: targetGroup.nodes.firstOrNull { it.name.trim() == trimmedNode }
+                ?: return false to "未在「${targetGroup.name}」中找到节点「$nodeName」"
+            selectNode(targetNode, targetGroup.name)
+            return true to "已切换「${targetGroup.name}」至「${targetNode.name}」"
         }
         val fallbackNode = state.nodes.firstOrNull { it.name == nodeName }
+            ?: state.nodes.firstOrNull { it.name.trim() == trimmedNode }
             ?: return false to "未找到节点「$nodeName」"
         selectNode(fallbackNode, targetGroupName)
-        return true to "已切换至节点「$nodeName」"
+        return true to "已切换至节点「${fallbackNode.name}」"
     }
 
     fun selectProfile(profileId: String) {

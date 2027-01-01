@@ -19,10 +19,11 @@ import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -30,7 +31,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,16 +68,14 @@ fun ProxyNodeGrid(
     activeProfileName: String = "默认配置"
 ) {
     val showGroupTabs = proxyGroups.size > 1
-    val groupTabRequesters = remember(proxyGroups.map { it.name }) {
-        proxyGroups.associate { it.name to FocusRequester() }
-    }
-    val activeTabFocusRequester = if (showGroupTabs) {
-        groupTabRequesters[groupName] ?: groupTabRequesters[proxyGroups.first().name]
-    } else {
-        null
-    }
     val currentGroupObj = proxyGroups.firstOrNull { it.name == groupName }
     val isAutoGroup = currentGroupObj != null && !currentGroupObj.type.equals("Selector", ignoreCase = true)
+    val gridState = rememberLazyGridState()
+
+    // 切换策略组时重置节点网格滚动位置，避免旧分组滚到底部导致新分组越界或错位
+    LaunchedEffect(groupName) {
+        runCatching { gridState.scrollToItem(0) }
+    }
 
     Column(
         modifier = modifier
@@ -140,7 +138,6 @@ fun ProxyNodeGrid(
                     key = { index, item -> "${index}_${item.name}" }
                 ) { index, group ->
                     val isCurrent = group.name == groupName
-                    val requester = groupTabRequesters[group.name] ?: FocusRequester()
                     val isFirst = index == 0
                     val isLast = index == proxyGroups.lastIndex
 
@@ -150,10 +147,10 @@ fun ProxyNodeGrid(
                         cornerRadius = 12.dp,
                         modifier = Modifier
                             .height(36.dp)
-                            .focusRequester(requester)
                             .focusProperties {
                                 up = topFocusRequester ?: FocusRequester.Cancel
-                                down = if (nodes.isNotEmpty()) firstNodeFocusRequester else FocusRequester.Cancel
+                                // 使用 Default 让 Compose 2D 空间寻焦自然落入下方网格，避免跨 Lazy 容器引用未挂载 FocusRequester 崩溃
+                                down = if (nodes.isNotEmpty()) FocusRequester.Default else FocusRequester.Cancel
                                 if (isFirst) left = masterSwitchFocusRequester
                                 if (isLast) right = FocusRequester.Cancel
                             }
@@ -209,19 +206,21 @@ fun ProxyNodeGrid(
                 }
             }
         } else {
+            // 移除 focusRestorer()：在 Compose 1.7 中切换策略组动态替换 LazyVerticalGrid 全部节点时，
+            // focusRestorer 持有的旧 PinnedHandle 释放会触发 IllegalStateException: Release should only be called once
             LazyVerticalGrid(
                 columns = GridCells.Fixed(GRID_COLUMNS),
+                state = gridState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .focusRequester(firstNodeFocusRequester)
-                    .focusRestorer(),
+                    .focusRequester(firstNodeFocusRequester),
                 contentPadding = PaddingValues(6.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 itemsIndexed(
                     items = nodes,
-                    key = { index, item -> "${index}_${item.name}" }
+                    key = { index, item -> "${groupName}_${index}_${item.name}" }
                 ) { index, node ->
                     val isFirstRow = index < GRID_COLUMNS
                     val isLeftColumn = index % GRID_COLUMNS == 0
@@ -232,7 +231,11 @@ fun ProxyNodeGrid(
                         .height(104.dp)
                         .focusProperties {
                             if (isFirstRow) {
-                                up = activeTabFocusRequester ?: topFocusRequester ?: FocusRequester.Cancel
+                                up = if (showGroupTabs) {
+                                    FocusRequester.Default
+                                } else {
+                                    topFocusRequester ?: FocusRequester.Cancel
+                                }
                             }
                             if (isLeftColumn) {
                                 left = masterSwitchFocusRequester
