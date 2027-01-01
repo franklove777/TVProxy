@@ -35,6 +35,20 @@ class SingBoxConfigAdapter : KernelConfigAdapter {
                     if (inbound.has("sniff")) {
                         inbound.remove("sniff")
                     }
+                    // 补齐 IPv6 TUN 地址，防止双栈宽带环境下 IPv6 流量绕过 VPN 直连泄漏
+                    val addrArr = inbound.optJSONArray("address")
+                    if (addrArr != null) {
+                        var hasIpv6 = false
+                        for (j in 0 until addrArr.length()) {
+                            if (addrArr.optString(j).contains(":")) {
+                                hasIpv6 = true
+                                break
+                            }
+                        }
+                        if (!hasIpv6) {
+                            addrArr.put("fdfe:dcba:9876::1/126")
+                        }
+                    }
                 }
             }
         }

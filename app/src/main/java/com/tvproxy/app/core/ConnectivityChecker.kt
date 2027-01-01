@@ -5,9 +5,12 @@ import com.tvproxy.app.model.ServiceCheckResult
 import com.tvproxy.app.model.ServiceCheckStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 /**
@@ -15,7 +18,19 @@ import java.util.concurrent.TimeUnit
  */
 object ConnectivityChecker {
 
+    /**
+     * 优先仅返回 IPv4 地址，避免国内移动/电信双栈宽带环境下 IP 探测走 IPv6 绕过代理或显示冗长 IPv6。
+     */
+    private val ipv4OnlyDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = Dns.SYSTEM.lookup(hostname)
+            val v4 = all.filterIsInstance<Inet4Address>()
+            return v4.ifEmpty { all }
+        }
+    }
+
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(ipv4OnlyDns)
         .callTimeout(10, TimeUnit.SECONDS)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)

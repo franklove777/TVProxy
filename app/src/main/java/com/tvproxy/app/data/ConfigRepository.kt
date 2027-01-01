@@ -39,6 +39,9 @@ class ConfigRepository(
     private val _outboundMode = MutableStateFlow(loadOutboundMode())
     val outboundMode: StateFlow<OutboundMode> = _outboundMode.asStateFlow()
 
+    private val _hideTimeoutNodes = MutableStateFlow(prefs.getBoolean(KEY_HIDE_TIMEOUT_NODES, true))
+    val hideTimeoutNodes: StateFlow<Boolean> = _hideTimeoutNodes.asStateFlow()
+
     private val _configUpdatedAt = MutableStateFlow(prefs.getLong(KEY_UPDATED_AT, 0L))
     val configUpdatedAt: StateFlow<Long> = _configUpdatedAt.asStateFlow()
 
@@ -345,6 +348,14 @@ class ConfigRepository(
         _outboundMode.value = mode
     }
 
+    /**
+     * 保存「是否隐藏超时节点」偏好（默认开启，用户可在电视端与手机端随时切换）。
+     */
+    fun saveHideTimeoutNodes(hide: Boolean) {
+        prefs.edit().putBoolean(KEY_HIDE_TIMEOUT_NODES, hide).apply()
+        _hideTimeoutNodes.value = hide
+    }
+
     private fun loadOutboundMode(): OutboundMode {
         return OutboundMode.fromValue(prefs.getString(KEY_OUTBOUND_MODE, OutboundMode.RULE.apiValue))
     }
@@ -456,6 +467,7 @@ class ConfigRepository(
         private const val KEY_SPLIT_MODE = "split_tunnel_mode"
         private const val KEY_SPLIT_PACKAGES = "split_tunnel_packages"
         private const val KEY_OUTBOUND_MODE = "outbound_route_mode"
+        private const val KEY_HIDE_TIMEOUT_NODES = "hide_timeout_nodes"
         private const val KEY_UPDATED_AT = "config_updated_at"
         private const val KEY_PROFILES_PREFIX = "subscription_profiles"
         private const val KEY_ACTIVE_PROFILE_PREFIX = "active_profile_id"

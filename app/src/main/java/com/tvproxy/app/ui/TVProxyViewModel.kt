@@ -63,6 +63,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
             profiles = configRepository.profiles.value,
             activeProfileId = configRepository.activeProfileId.value,
             outboundMode = configRepository.outboundMode.value,
+            hideTimeoutNodes = configRepository.hideTimeoutNodes.value,
             serviceChecks = ConnectivityChecker.defaultServices(),
             splitTunnelConfig = configRepository.splitTunnelConfig.value,
             lanServerUrl = "http://${QrCodeGenerator.getLanIpv4Address()}:${LanConfigServer.DEFAULT_PORT}"
@@ -73,6 +74,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
     private var lanServer: LanConfigServer? = null
     private var telemetryJob: Job? = null
     private var ipRefreshJob: Job? = null
+    private var delayTestJob: Job? = null
 
     @Volatile
     private var sortByDelayEnabled: Boolean = false
@@ -134,8 +136,11 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                     onSelectNode = { groupName, nodeName ->
                         selectNodeByName(nodeName, groupName)
                     },
-                    onTestAllDelays = {
-                        testAllNodesDelay()
+                    onTestAllDelays = { priorityGroup ->
+                        testAllNodesDelay(priorityGroup)
+                    },
+                    onSetHideTimeoutNodes = { hide ->
+                        setHideTimeoutNodes(hide)
                     },
                     onToggleVpn = {
                         toggleVpnFromLan()
@@ -237,7 +242,8 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                         proxyGroups = mergedGroups,
                         activeGroupName = activeGroup?.name ?: preview.groupName,
                         selectedNodeName = activeGroup?.selectedNode ?: preview.selectedNode,
-                        nodes = activeGroup?.nodes ?: emptyList()
+                        nodes = activeGroup?.nodes ?: emptyList(),
+                        isSortedByDelay = sortByDelayEnabled
                     )
                 }
             }
@@ -246,6 +252,12 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             configRepository.outboundMode.collect { mode ->
                 _uiState.update { it.copy(outboundMode = mode) }
+            }
+        }
+
+        viewModelScope.launch {
+            configRepository.hideTimeoutNodes.collect { hide ->
+                _uiState.update { it.copy(hideTimeoutNodes = hide) }
             }
         }
     }
@@ -289,7 +301,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                             }
                             val mergedGroups = finalizeGroups(
                                 groups = rawMergedGroups,
-                                applySort = sortByDelayEnabled && !current.isTestingAllDelays
+                                applySort = sortByDelayEnabled
                             )
                             val activeGroup = mergedGroups.firstOrNull { it.name == current.activeGroupName }
                                 ?: mergedGroups.firstOrNull { it.name == snapshot.groupName }
@@ -297,6 +309,7 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
 
                             current.copy(
                                 isApiReachable = true,
+                                isSortedByDelay = sortByDelayEnabled,
                                 proxyGroups = mergedGroups,
                                 activeGroupName = activeGroup?.name ?: snapshot.groupName,
                                 selectedNodeName = activeGroup?.selectedNode ?: snapshot.selectedNode,
@@ -561,9 +574,18 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun testAllNodesDelay() {
+    fun setHideTimeoutNodes(hide: Boolean) {
+        configRepository.saveHideTimeoutNodes(hide)
+        _uiState.update { it.copy(hideTimeoutNodes = hide) }
+    }
+
+    fun toggleHideTimeoutNodes() {
+        setHideTimeoutNodes(!_uiState.value.hideTimeoutNodes)
+    }
+
+    fun testAllNodesDelay(priorityGroupName: String? = null) {
         val stateSnapshot = _uiState.value
-        if (stateSnapshot.isTestingAllDelays || stateSnapshot.vpnState != VpnState.RUNNING) return
+        if (stateSnapshot.vpnState != VpnState.RUNNING) return
 
         val nonTestableTypes = setOf("selector", "urltest", "fallback", "loadbalance", "direct", "block")
         val groupNames = stateSnapshot.proxyGroups.map { it.name }.toSet()
@@ -573,44 +595,68 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                 !node.name.equals("direct", ignoreCase = true)
         }
 
-        // 测试全部分组中的所有真实节点（当前正在查看的分组节点排在最前面优先测，避免漏测其他分类）
-        val currentRealNames = stateSnapshot.nodes.filter(isRealProxyNode).map { it.name }
-        val allGroupRealNames = stateSnapshot.proxyGroups.flatMap { it.nodes }
+        // 优先测当前屏幕（手机指定分组或电视当前分组）下的真实节点，随后测全部分组剩余节点
+        val priorityGroup = priorityGroupName?.takeIf { it.isNotBlank() }?.let { gName ->
+            stateSnapshot.proxyGroups.firstOrNull { it.name == gName }
+        }
+        val priorityNodes = (priorityGroup?.nodes ?: stateSnapshot.nodes)
             .filter(isRealProxyNode)
             .map { it.name }
-        val targetNames = (currentRealNames + allGroupRealNames).distinct()
+            .distinct()
+        val prioritySet = priorityNodes.toSet()
 
-        if (targetNames.isEmpty()) return
-        val targetSet = targetNames.toSet()
+        val remainingNodes = stateSnapshot.proxyGroups.flatMap { it.nodes }
+            .filter(isRealProxyNode)
+            .map { it.name }
+            .distinct()
+            .filter { it !in prioritySet }
 
-        viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(
-                    isTestingAllDelays = true,
-                    proxyGroups = state.proxyGroups.map { g ->
-                        g.copy(nodes = g.nodes.map { n -> if (n.name in targetSet) n.copy(isTesting = true) else n })
-                    },
-                    nodes = state.nodes.map { n -> if (n.name in targetSet) n.copy(isTesting = true) else n }
-                )
-            }
+        val allTargets = priorityNodes + remainingNodes
+        if (allTargets.isEmpty()) return
+        val allTargetSet = allTargets.toSet()
 
-            // 限制 8 并发防止低功耗电视路由器打满，每测完一个节点即刻回写全部相关分组的 UI（实时渐进反馈）
-            val semaphore = Semaphore(8)
-            coroutineScope {
-                targetNames.map { nodeName ->
-                    async(Dispatchers.IO) {
-                        val measured = semaphore.withPermit {
-                            apiClient.testProxyDelay(
-                                nodeName = nodeName,
-                                timeoutMs = 3500
-                            )
-                        }
-                        val finalDelay = measured ?: -1
-                        _uiState.update { state ->
-                            state.copy(
-                                proxyGroups = state.proxyGroups.map { g ->
-                                    g.copy(
-                                        nodes = g.nodes.map { item ->
+        // 若上一次测速仍未结束，安全取消后立即重测，避免测速按钮“假死”失效
+        delayTestJob?.cancel()
+        delayTestJob = viewModelScope.launch {
+            try {
+                _uiState.update { state ->
+                    state.copy(
+                        isTestingAllDelays = true,
+                        proxyGroups = state.proxyGroups.map { g ->
+                            g.copy(nodes = g.nodes.map { n -> if (n.name in allTargetSet) n.copy(isTesting = true) else n })
+                        },
+                        nodes = state.nodes.map { n -> if (n.name in allTargetSet) n.copy(isTesting = true) else n }
+                    )
+                }
+
+                // 16 并发 + 2.5 秒超时（配合 ClashApiClient 32 并发池，测速速度提升 3~4 倍）
+                val semaphore = Semaphore(16)
+                suspend fun probeBatch(batch: List<String>) {
+                    if (batch.isEmpty()) return
+                    coroutineScope {
+                        batch.map { nodeName ->
+                            async(Dispatchers.IO) {
+                                val measured = semaphore.withPermit {
+                                    apiClient.testProxyDelay(
+                                        nodeName = nodeName,
+                                        timeoutMs = 2500
+                                    )
+                                }
+                                val finalDelay = measured ?: -1
+                                _uiState.update { state ->
+                                    state.copy(
+                                        proxyGroups = state.proxyGroups.map { g ->
+                                            g.copy(
+                                                nodes = g.nodes.map { item ->
+                                                    if (item.name == nodeName) {
+                                                        item.copy(delayMs = finalDelay, isTesting = false)
+                                                    } else {
+                                                        item
+                                                    }
+                                                }
+                                            )
+                                        },
+                                        nodes = state.nodes.map { item ->
                                             if (item.name == nodeName) {
                                                 item.copy(delayMs = finalDelay, isTesting = false)
                                             } else {
@@ -618,36 +664,64 @@ class TVProxyViewModel(application: Application) : AndroidViewModel(application)
                                             }
                                         }
                                     )
-                                },
-                                nodes = state.nodes.map { item ->
-                                    if (item.name == nodeName) {
-                                        item.copy(delayMs = finalDelay, isTesting = false)
-                                    } else {
-                                        item
-                                    }
                                 }
-                            )
-                        }
+                            }
+                        }.awaitAll()
                     }
-                }.awaitAll()
-            }
+                }
 
-            // 全部测速完成后，自动汇总子分组延迟并按延迟升序排序（最快节点置顶，超时沉底）
-            sortByDelayEnabled = true
-            _uiState.update { state ->
-                val clearedGroups = state.proxyGroups.map { g ->
+                // 第一阶段：先测完当前查看的分组，立刻生效排序（约 2~3 秒即刻看到排序与筛选结果）
+                probeBatch(priorityNodes)
+                sortByDelayEnabled = true
+                applySortedSnapshot(keepTestingFlag = remainingNodes.isNotEmpty())
+
+                // 第二阶段：继续测完其他所有分组，完成后全量汇总子分组延迟并排序
+                probeBatch(remainingNodes)
+                sortByDelayEnabled = true
+                applySortedSnapshot(keepTestingFlag = false)
+            } finally {
+                _uiState.update { state ->
+                    if (!state.isTestingAllDelays) {
+                        state
+                    } else {
+                        val clearedGroups = state.proxyGroups.map { g ->
+                            g.copy(nodes = g.nodes.map { it.copy(isTesting = false) })
+                        }
+                        val sortedGroups = finalizeGroups(clearedGroups, applySort = sortByDelayEnabled)
+                        val activeGroup = sortedGroups.firstOrNull { it.name == state.activeGroupName }
+                        state.copy(
+                            isTestingAllDelays = false,
+                            isSortedByDelay = sortByDelayEnabled,
+                            proxyGroups = sortedGroups,
+                            nodes = activeGroup?.nodes ?: state.nodes.map { it.copy(isTesting = false) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySortedSnapshot(keepTestingFlag: Boolean) {
+        _uiState.update { state ->
+            val groups = if (keepTestingFlag) {
+                state.proxyGroups
+            } else {
+                state.proxyGroups.map { g ->
                     g.copy(nodes = g.nodes.map { it.copy(isTesting = false) })
                 }
-                val sortedGroups = finalizeGroups(clearedGroups, applySort = true)
-                val activeGroup = sortedGroups.firstOrNull { it.name == state.activeGroupName }
-                val sortedActiveNodes = activeGroup?.nodes
-                    ?: sortNodesByDelay(state.nodes.map { it.copy(isTesting = false) })
-                state.copy(
-                    isTestingAllDelays = false,
-                    proxyGroups = sortedGroups,
-                    nodes = sortedActiveNodes
-                )
             }
+            val sortedGroups = finalizeGroups(groups, applySort = true)
+            val activeGroup = sortedGroups.firstOrNull { it.name == state.activeGroupName }
+            val sortedActiveNodes = activeGroup?.nodes
+                ?: sortNodesByDelay(
+                    if (keepTestingFlag) state.nodes else state.nodes.map { it.copy(isTesting = false) }
+                )
+            state.copy(
+                isTestingAllDelays = keepTestingFlag,
+                isSortedByDelay = true,
+                proxyGroups = sortedGroups,
+                nodes = sortedActiveNodes
+            )
         }
     }
 

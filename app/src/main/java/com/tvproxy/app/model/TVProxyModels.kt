@@ -199,6 +199,8 @@ data class TVProxyUiState(
     val lanServerUrl: String = "",
     val isApiReachable: Boolean = false,
     val isTestingAllDelays: Boolean = false,
+    val isSortedByDelay: Boolean = false,
+    val hideTimeoutNodes: Boolean = true,
     val isQrDialogVisible: Boolean = false,
     val lastConfigUpdatedAt: Long = 0L
 )

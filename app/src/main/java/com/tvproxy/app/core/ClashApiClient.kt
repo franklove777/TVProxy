@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -52,10 +53,21 @@ open class ClashApiClient(
         listOf("PROXY", "Proxy", "节点选择", "GLOBAL")
 
     protected val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 32
+            }
+        )
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .writeTimeout(3, TimeUnit.SECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val delayHttpClient: OkHttpClient = httpClient.newBuilder()
+        .callTimeout(4500, TimeUnit.MILLISECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
         .build()
 
     protected val baseHttpUrl: String
@@ -198,7 +210,7 @@ open class ClashApiClient(
                 .get()
                 .build()
 
-            httpClient.newCall(request).execute().use { resp ->
+            delayHttpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val json = JSONObject(resp.body?.string().orEmpty())
                 val delay = json.optInt("delay", -1)

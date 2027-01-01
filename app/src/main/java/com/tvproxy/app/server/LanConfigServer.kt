@@ -37,7 +37,8 @@ class LanConfigServer(
     private val onSplitTunnelUpdated: (SplitTunnelConfig) -> Unit,
     private val onOutboundModeUpdated: (OutboundMode) -> Unit = {},
     private val onSelectNode: (String?, String) -> Pair<Boolean, String> = { _, _ -> false to "不支持切换节点" },
-    private val onTestAllDelays: () -> Unit = {},
+    private val onTestAllDelays: (String?) -> Unit = {},
+    private val onSetHideTimeoutNodes: (Boolean) -> Unit = {},
     private val onToggleVpn: () -> Pair<Boolean, String> = { false to "请在电视端操作开关" },
     private val onCheckServices: () -> Unit = {},
     private val onRefreshIpInfo: () -> Unit = {},
@@ -93,7 +94,8 @@ class LanConfigServer(
                 method == Method.POST && uri == "/api/outbound-mode" -> handlePostOutboundMode(session)
                 method == Method.GET && uri == "/api/nodes" -> handleGetNodes()
                 method == Method.POST && uri == "/api/nodes/select" -> handleSelectNode(session)
-                method == Method.POST && uri == "/api/nodes/test-all" -> handleTestAllNodes()
+                method == Method.POST && uri == "/api/nodes/test-all" -> handleTestAllNodes(session)
+                method == Method.POST && uri == "/api/nodes/hide-timeout" -> handleSetHideTimeout(session)
                 method == Method.POST && uri == "/api/vpn/toggle" -> handleToggleVpn()
                 method == Method.GET && uri == "/api/services" -> handleGetServices()
                 method == Method.POST && uri == "/api/services/check" -> handleCheckServices()
@@ -559,6 +561,8 @@ class LanConfigServer(
                 .put("groupName", ui.activeGroupName)
                 .put("selectedNode", ui.selectedNodeName)
                 .put("isTestingAllDelays", ui.isTestingAllDelays)
+                .put("isSortedByDelay", ui.isSortedByDelay)
+                .put("hideTimeoutNodes", ui.hideTimeoutNodes)
                 .put("vpnState", ui.vpnState.name)
                 .put("nodes", arr)
                 .put("groups", groupsArr)
@@ -586,7 +590,7 @@ class LanConfigServer(
         }
     }
 
-    private fun handleTestAllNodes(): Response {
+    private fun handleTestAllNodes(session: IHTTPSession): Response {
         val ui = uiStateProvider()
         if (ui.vpnState.name != "RUNNING") {
             return jsonResponse(
@@ -594,10 +598,29 @@ class LanConfigServer(
                 JSONObject().put("ok", false).put("error", "请先开启电视端代理后再测速")
             )
         }
-        onTestAllDelays()
+        val priorityGroup = runCatching {
+            val body = readRequestBody(session)
+            if (body.isNotBlank()) JSONObject(body).optString("group").trim().ifBlank { null } else null
+        }.getOrNull()
+        onTestAllDelays(priorityGroup)
         return jsonResponse(
             Response.Status.OK,
-            JSONObject().put("ok", true).put("message", "已开始并发测速，延迟结果将自动刷新")
+            JSONObject().put("ok", true).put("message", "已开始高速并发测速，测完自动按延迟排序")
+        )
+    }
+
+    private fun handleSetHideTimeout(session: IHTTPSession): Response {
+        val body = readRequestBody(session)
+        val hide = runCatching {
+            JSONObject(body).optBoolean("hide", !uiStateProvider().hideTimeoutNodes)
+        }.getOrDefault(!uiStateProvider().hideTimeoutNodes)
+        onSetHideTimeoutNodes(hide)
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("ok", true)
+                .put("hideTimeoutNodes", hide)
+                .put("message", if (hide) "已开启：隐藏超时节点" else "已关闭：显示全部节点（含超时）")
         )
     }
 
@@ -926,13 +949,15 @@ class LanConfigServer(
                   align-items: center;
                   justify-content: space-between;
                 }
-                .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
-                .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+                .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; }
+                .grid-2 > .card { min-width: 0; overflow: hidden; }
+                .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
                 .metric-tile {
                   background: var(--bg);
                   border: 1px solid var(--border);
                   border-radius: 14px;
                   padding: 10px 10px;
+                  min-width: 0;
                 }
                 .metric-label { font-size: 11px; color: var(--muted); }
                 .metric-val { font-size: 14px; font-weight: 700; color: var(--ink); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -949,12 +974,14 @@ class LanConfigServer(
                   border-radius: 16px;
                   padding: 12px 14px;
                   margin-top: 10px;
+                  overflow: hidden;
                 }
                 .ip-badge { font-size: 11px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
-                .ip-main-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-                .ip-country { font-size: 17px; font-weight: 700; }
-                .ip-addr { font-size: 14px; font-weight: 600; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-                .ip-meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+                .ip-main-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+                .ip-country { font-size: 17px; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+                .ip-addr { font-size: 13px; font-weight: 600; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; overflow-wrap: anywhere; line-height: 1.45; }
+                .ip-meta-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 12px; margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+                .ip-meta-grid > div { min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
                 .ip-meta-grid b { color: var(--ink); font-weight: 600; }
                 .stat-big { font-size: 20px; font-weight: 700; color: var(--ink); margin-top: 2px; }
                 .stat-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
@@ -1303,6 +1330,7 @@ class LanConfigServer(
                   <div class="top-bar">
                     <h1 class="page-title">代理</h1>
                     <div class="header-actions">
+                      <button class="group-tab active" id="hideTimeoutBtn" style="padding:7px 12px;font-size:12px" onclick="toggleHideTimeout()">隐藏超时</button>
                       <button class="icon-btn solo" title="全部测速" onclick="testAllDelays()">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                       </button>
@@ -1885,6 +1913,9 @@ class LanConfigServer(
                 let activePhoneGroupName = '';
                 let cachedNodes = [];
                 let latestTestingFlag = false;
+                let latestSortedFlag = false;
+                let hideTimeoutNodesEnabled = true;
+                let fastTestPollTimer = null;
 
                 function renderActivePhoneGroup() {
                   const tabsEl = document.getElementById('proxyGroupTabs');
@@ -1902,8 +1933,20 @@ class LanConfigServer(
                   }
 
                   const activeGroup = cachedGroups.find(g => g.name === activePhoneGroupName) || cachedGroups[0];
-                  const nodes = activeGroup ? (activeGroup.nodes || []) : cachedNodes;
+                  const rawNodes = activeGroup ? (activeGroup.nodes || []) : [];
+                  const hiddenCount = rawNodes.filter(n => n.delayMs != null && n.delayMs < 0 && !n.isSelected).length;
+                  const nodes = hideTimeoutNodesEnabled
+                    ? rawNodes.filter(n => !(n.delayMs != null && n.delayMs < 0 && !n.isSelected))
+                    : rawNodes;
                   cachedNodes = nodes;
+
+                  const hideBtn = document.getElementById('hideTimeoutBtn');
+                  if (hideBtn) {
+                    hideBtn.classList.toggle('active', hideTimeoutNodesEnabled);
+                    hideBtn.textContent = hideTimeoutNodesEnabled
+                      ? (hiddenCount > 0 ? ('已隐藏超时 (' + hiddenCount + ')') : '隐藏超时 · 开')
+                      : (hiddenCount > 0 ? ('显示超时 (' + hiddenCount + ')') : '隐藏超时 · 关');
+                  }
 
                   const groupTitle = activeGroup ? activeGroup.name : 'PROXY';
                   const groupType = activeGroup ? (activeGroup.type || 'Selector') : 'Selector';
@@ -1912,12 +1955,17 @@ class LanConfigServer(
 
                   document.getElementById('proxyGroupTitle').textContent = groupTitle + (isAuto ? ' · 自动选优' : '');
                   document.getElementById('proxySelectedHint').textContent =
-                    '当前：' + selectedName + (latestTestingFlag ? '（测速中...）' : '');
-                  document.getElementById('proxyCountChip').textContent = nodes.length + ' 项';
+                    '当前：' + selectedName +
+                    (latestTestingFlag ? '（测速中...）' : (latestSortedFlag ? ' · 已按延迟排序' : ''));
+                  document.getElementById('proxyCountChip').textContent = nodes.length + '/' + rawNodes.length + ' 项';
 
                   const grid = document.getElementById('nodeGrid');
                   if (!nodes.length) {
-                    grid.innerHTML = '<div class="empty-card" style="grid-column:1 / -1"><div class="empty-title">暂无节点</div><div class="empty-desc">请先在「配置」页导入订阅链接或二维码</div></div>';
+                    const emptyTitle = (rawNodes.length && hideTimeoutNodesEnabled) ? '当前分组节点均超时' : '暂无节点';
+                    const emptyDesc = (rawNodes.length && hideTimeoutNodesEnabled)
+                      ? '已隐藏 ' + rawNodes.length + ' 个超时节点，可点击右上角「已隐藏超时」查看全部，或点击闪电图标重新测速'
+                      : '请先在「配置」页导入订阅链接或二维码';
+                    grid.innerHTML = '<div class="empty-card" style="grid-column:1 / -1"><div class="empty-title">' + emptyTitle + '</div><div class="empty-desc">' + emptyDesc + '</div></div>';
                     return;
                   }
                   grid.innerHTML = nodes.map((n, idx) => {
@@ -1952,6 +2000,10 @@ class LanConfigServer(
                 async function loadNodes() {
                   const data = await (await fetch('/api/nodes')).json();
                   latestTestingFlag = !!data.isTestingAllDelays;
+                  latestSortedFlag = !!data.isSortedByDelay;
+                  if (typeof data.hideTimeoutNodes === 'boolean') {
+                    hideTimeoutNodesEnabled = data.hideTimeoutNodes;
+                  }
                   const groups = data.groups && data.groups.length
                     ? data.groups
                     : [{
@@ -1965,6 +2017,27 @@ class LanConfigServer(
                     activePhoneGroupName = data.groupName || (cachedGroups[0] ? cachedGroups[0].name : 'PROXY');
                   }
                   renderActivePhoneGroup();
+                  if (!latestTestingFlag && fastTestPollTimer) {
+                    clearInterval(fastTestPollTimer);
+                    fastTestPollTimer = null;
+                  }
+                }
+
+                async function toggleHideTimeout() {
+                  const next = !hideTimeoutNodesEnabled;
+                  hideTimeoutNodesEnabled = next;
+                  renderActivePhoneGroup();
+                  try {
+                    const res = await fetchWithTimeout('/api/nodes/hide-timeout', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                      body: JSON.stringify({ hide: next })
+                    }, 10000);
+                    const data = await res.json();
+                    showToast(data.message || (next ? '已隐藏超时节点' : '已显示全部节点'));
+                  } catch (e) {
+                    showToast('同步开关失败：' + (e && e.message ? e.message : '网络异常'));
+                  }
                 }
 
                 async function selectNodeByIndex(idx) {
@@ -1981,13 +2054,29 @@ class LanConfigServer(
                 }
 
                 async function testAllDelays() {
-                  const res = await fetch('/api/nodes/test-all', { method: 'POST' });
-                  const data = await res.json();
-                  showToast(data.message || data.error || '已发起测速');
-                  if (data.ok) {
-                    loadNodes();
-                    setTimeout(loadNodes, 2500);
-                    setTimeout(loadNodes, 5500);
+                  try {
+                    const res = await fetchWithTimeout('/api/nodes/test-all', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                      body: JSON.stringify({ group: activePhoneGroupName })
+                    }, 10000);
+                    const data = await res.json();
+                    showToast(data.message || data.error || '已发起测速');
+                    if (data.ok) {
+                      loadNodes().catch(() => {});
+                      if (fastTestPollTimer) clearInterval(fastTestPollTimer);
+                      let ticks = 0;
+                      fastTestPollTimer = setInterval(() => {
+                        ticks += 1;
+                        loadNodes().catch(() => {});
+                        if (ticks >= 25) {
+                          clearInterval(fastTestPollTimer);
+                          fastTestPollTimer = null;
+                        }
+                      }, 1200);
+                    }
+                  } catch (e) {
+                    showToast('测速请求失败：' + (e && e.message ? e.message : '请检查连接'));
                   }
                 }
 
@@ -2004,8 +2093,11 @@ class LanConfigServer(
                 function maskIpText(ip) {
                   if (!ip) return '--';
                   if (!maskIpEnabled) return ip;
-                  const parts = String(ip).split('.');
-                  return parts.length === 4 ? (parts[0] + '.' + parts[1] + '.*.*') : '***';
+                  const s = String(ip);
+                  const v4 = s.split('.');
+                  if (v4.length === 4) return v4[0] + '.' + v4[1] + '.*.*';
+                  const v6 = s.split(':');
+                  return v6.length >= 3 ? (v6[0] + ':' + v6[1] + ':****:****') : '***';
                 }
 
                 function toggleIpMask() {

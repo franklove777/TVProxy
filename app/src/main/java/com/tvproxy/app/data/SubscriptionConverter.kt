@@ -586,7 +586,8 @@ object SubscriptionConverter {
         put("type", "tun")
         put("tag", "tun-in")
         put("interface_name", "tun0")
-        put("address", JSONArray().put("172.19.0.1/30"))
+        // 双栈 TUN 地址（IPv4 + IPv6），避免国内 IPv6 宽带环境下海外 IPv6 流量绕过 VPN 泄漏
+        put("address", JSONArray().put("172.19.0.1/30").put("fdfe:dcba:9876::1/126"))
         put("mtu", 9000)
         put("auto_route", true)
         put("strict_route", false)

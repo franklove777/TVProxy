@@ -64,6 +64,9 @@ fun ProxyNodeGrid(
     modifier: Modifier = Modifier,
     proxyGroups: List<ProxyGroup> = emptyList(),
     onSelectGroup: (String) -> Unit = {},
+    hideTimeoutNodes: Boolean = true,
+    isSortedByDelay: Boolean = false,
+    onToggleHideTimeoutNodes: () -> Unit = {},
     topFocusRequester: FocusRequester? = null,
     activeProfileName: String = "默认配置"
 ) {
@@ -71,6 +74,14 @@ fun ProxyNodeGrid(
     val currentGroupObj = proxyGroups.firstOrNull { it.name == groupName }
     val isAutoGroup = currentGroupObj != null && !currentGroupObj.type.equals("Selector", ignoreCase = true)
     val gridState = rememberLazyGridState()
+
+    val hiddenTimeoutCount = nodes.count { (it.delayMs ?: 0) < 0 && !it.isSelected }
+    val visibleNodes = if (hideTimeoutNodes) {
+        nodes.filter { (it.delayMs ?: 0) >= 0 || it.isSelected }
+    } else {
+        nodes
+    }
+    val hasToolbarRow = showGroupTabs || nodes.isNotEmpty()
 
     // 切换策略组时重置节点网格滚动位置，避免旧分组滚到底部导致新分组越界或错位
     LaunchedEffect(groupName) {
@@ -120,58 +131,95 @@ fun ProxyNodeGrid(
                 }
             }
             Text(
-                text = "订阅：$activeProfileName · 共 ${nodes.size} 项",
+                text = buildString {
+                    append("订阅：$activeProfileName · ${visibleNodes.size}/${nodes.size} 项")
+                    if (isSortedByDelay) append(" · 已按延迟排序")
+                },
                 color = TVProxyColors.TextSecondary,
                 fontSize = 13.sp
             )
         }
 
-        if (showGroupTabs) {
+        if (hasToolbarRow) {
             Spacer(modifier = Modifier.height(10.dp))
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(horizontal = 2.dp)
             ) {
-                rowItemsIndexed(
-                    items = proxyGroups,
-                    key = { index, item -> "${index}_${item.name}" }
-                ) { index, group ->
-                    val isCurrent = group.name == groupName
-                    val isFirst = index == 0
-                    val isLast = index == proxyGroups.lastIndex
+                if (showGroupTabs) {
+                    rowItemsIndexed(
+                        items = proxyGroups,
+                        key = { index, item -> "${index}_${item.name}" }
+                    ) { index, group ->
+                        val isCurrent = group.name == groupName
+                        val isFirst = index == 0
 
+                        FocusableTvCard(
+                            onClick = { onSelectGroup(group.name) },
+                            isActive = isCurrent,
+                            cornerRadius = 12.dp,
+                            modifier = Modifier
+                                .height(36.dp)
+                                .focusProperties {
+                                    up = topFocusRequester ?: FocusRequester.Cancel
+                                    down = if (visibleNodes.isNotEmpty()) FocusRequester.Default else FocusRequester.Cancel
+                                    if (isFirst) left = masterSwitchFocusRequester
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = group.name,
+                                    color = if (isCurrent) TVProxyColors.TextPrimary else TVProxyColors.TextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "${group.nodes.size}",
+                                    color = TVProxyColors.TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 可由用户自由开关的「隐藏超时节点」胶囊按钮（默认开启）
+                item(key = "toggle_hide_timeout") {
+                    val toggleLabel = if (hideTimeoutNodes) {
+                        if (hiddenTimeoutCount > 0) "已隐藏超时 ($hiddenTimeoutCount)" else "隐藏超时 · 开"
+                    } else {
+                        if (hiddenTimeoutCount > 0) "显示超时 ($hiddenTimeoutCount)" else "隐藏超时 · 关"
+                    }
                     FocusableTvCard(
-                        onClick = { onSelectGroup(group.name) },
-                        isActive = isCurrent,
+                        onClick = onToggleHideTimeoutNodes,
+                        isActive = hideTimeoutNodes,
                         cornerRadius = 12.dp,
                         modifier = Modifier
                             .height(36.dp)
                             .focusProperties {
                                 up = topFocusRequester ?: FocusRequester.Cancel
-                                // 使用 Default 让 Compose 2D 空间寻焦自然落入下方网格，避免跨 Lazy 容器引用未挂载 FocusRequester 崩溃
-                                down = if (nodes.isNotEmpty()) FocusRequester.Default else FocusRequester.Cancel
-                                if (isFirst) left = masterSwitchFocusRequester
-                                if (isLast) right = FocusRequester.Cancel
+                                down = if (visibleNodes.isNotEmpty()) FocusRequester.Default else FocusRequester.Cancel
+                                if (!showGroupTabs) left = masterSwitchFocusRequester
+                                right = FocusRequester.Cancel
                             }
                     ) {
-                        Row(
+                        Box(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = group.name,
-                                color = if (isCurrent) TVProxyColors.TextPrimary else TVProxyColors.TextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "${group.nodes.size}",
-                                color = TVProxyColors.TextSecondary,
-                                fontSize = 11.sp
+                                text = toggleLabel,
+                                color = if (hideTimeoutNodes) TVProxyColors.AccentCyan else TVProxyColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
                             )
                         }
                     }
@@ -181,17 +229,17 @@ fun ProxyNodeGrid(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        if (nodes.isEmpty()) {
+        if (visibleNodes.isEmpty()) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = if (vpnState == VpnState.RUNNING) {
-                            "正在从 127.0.0.1:9090 获取节点..."
-                        } else {
-                            "尚未加载代理节点"
+                        text = when {
+                            nodes.isNotEmpty() && hideTimeoutNodes -> "当前分组内 ${nodes.size} 个节点均已超时"
+                            vpnState == VpnState.RUNNING -> "正在从 127.0.0.1:9090 获取节点..."
+                            else -> "尚未加载代理节点"
                         },
                         color = TVProxyColors.TextPrimary,
                         fontSize = 18.sp,
@@ -199,7 +247,11 @@ fun ProxyNodeGrid(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "请点击左侧「手机扫码导入订阅」，粘贴链接或识别二维码导入 ${BuildConfig.CORE_DISPLAY_NAME} 订阅",
+                        text = if (nodes.isNotEmpty() && hideTimeoutNodes) {
+                            "按上键选择「已隐藏超时」可切换显示全部超时节点，或点击左侧重新测速"
+                        } else {
+                            "请点击左侧「手机扫码导入订阅」，粘贴链接或识别二维码导入 ${BuildConfig.CORE_DISPLAY_NAME} 订阅"
+                        },
                         color = TVProxyColors.TextSecondary,
                         fontSize = 14.sp
                     )
@@ -219,7 +271,7 @@ fun ProxyNodeGrid(
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 itemsIndexed(
-                    items = nodes,
+                    items = visibleNodes,
                     key = { index, item -> "${groupName}_${index}_${item.name}" }
                 ) { index, node ->
                     val isFirstRow = index < GRID_COLUMNS
@@ -231,7 +283,7 @@ fun ProxyNodeGrid(
                         .height(104.dp)
                         .focusProperties {
                             if (isFirstRow) {
-                                up = if (showGroupTabs) {
+                                up = if (hasToolbarRow) {
                                     FocusRequester.Default
                                 } else {
                                     topFocusRequester ?: FocusRequester.Cancel

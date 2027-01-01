@@ -221,6 +221,7 @@ fun TVProxyHomeScreen(
     onToggleVpn: () -> Unit,
     onSelectNode: (ProxyNode) -> Unit,
     onSelectGroup: (String) -> Unit = {},
+    onToggleHideTimeoutNodes: () -> Unit = {},
     onTestAllDelays: () -> Unit,
     onOpenQrDialog: () -> Unit,
     onDismissQrDialog: () -> Unit,
@@ -407,6 +408,9 @@ fun TVProxyHomeScreen(
                     nodes = uiState.nodes,
                     proxyGroups = uiState.proxyGroups,
                     onSelectGroup = onSelectGroup,
+                    hideTimeoutNodes = uiState.hideTimeoutNodes,
+                    isSortedByDelay = uiState.isSortedByDelay,
+                    onToggleHideTimeoutNodes = onToggleHideTimeoutNodes,
                     firstNodeFocusRequester = firstNodeFocusRequester,
                     masterSwitchFocusRequester = masterSwitchFocusRequester,
                     topFocusRequester = gridTopFocusTarget,
@@ -2074,8 +2078,10 @@ private fun IpInfoDialog(
     fun formatIpText(ip: String): String {
         if (ip.isBlank()) return "--"
         if (!maskIp) return ip
-        val parts = ip.split(".")
-        return if (parts.size == 4) "${parts[0]}.${parts[1]}.*.*" else "***"
+        val v4 = ip.split(".")
+        if (v4.size == 4) return "${v4[0]}.${v4[1]}.*.*"
+        val v6 = ip.split(":")
+        return if (v6.size >= 3) "${v6[0]}:${v6[1]}:****:****" else "***"
     }
 
     Dialog(
